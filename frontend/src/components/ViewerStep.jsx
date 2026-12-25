@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { downloadAndSave } from '../api.js';
+import { apiDelete, downloadAndSave } from '../api.js';
 import {
   HEALTH_META,
   PACK_LOG_LABEL,
@@ -105,6 +105,17 @@ function SelectionCard({ item, mode, playing, hasItems, view, colorLookup }) {
                   </span>
                 </div>
                 <span className="pos-hint">X=0 是车头/柜头端（远离柜门），X 越大越靠近柜门；柜门在 X=L 一端。</span>
+              </dd>
+            </div>
+            <div>
+              <dt>纯装柜逻辑稳定</dt>
+              <dd>
+                <div className="pos-grid">
+                  <span>底部支撑率 <b>{item.layer_no > 1 ? fmtPct(item.support_ratio, 0) : '柜底'}</b></span>
+                  <span>重心投影 <b>{item.layer_no > 1 ? (item.support_centered ? '在支撑面内' : '未受支撑') : '柜底'}</b></span>
+                  <span>上方总箱数（含高层） <b>{item.boxes_above || 0} 箱</b></span>
+                </div>
+                {item.stability_note ? <span className="pos-hint">{item.stability_note}</span> : null}
               </dd>
             </div>
             <div>
@@ -240,7 +251,7 @@ function MiniOrderList({ items, currentStep, selectedStep, onSelect, colorLookup
   );
 }
 
-export default function ViewerStep({ shipment, plan, suppliers, notify, goRecommend }) {
+export default function ViewerStep({ shipment, plan, suppliers, notify, goRecommend, onPlanDeleted }) {
   const containers = plan?.containers || [];
   const allItems = plan?.packed_items || [];
   const unpackedItems = plan?.unpacked_items || [];
@@ -254,6 +265,7 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [downloading, setDownloading] = useState(null);
+  const [deletingPlan, setDeletingPlan] = useState(false);
 
   const stepRef = useRef(currentStep);
   stepRef.current = currentStep;
@@ -545,6 +557,25 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
     }
   };
 
+  const handleDeletePlan = async () => {
+    if (!plan || deletingPlan) return;
+    const ok = window.confirm(
+      `确定删除方案 #${plan.id}“${plan.name || '装柜方案'}”吗？\n\n` +
+        '只会删除这个方案的推荐/装柜结果，批次、货行、上传文件和其他方案不受影响。此操作不可恢复。',
+    );
+    if (!ok) return;
+    setDeletingPlan(true);
+    try {
+      const result = await apiDelete(`/api/plans/${plan.id}`);
+      notify?.(result?.message || '方案已删除。', 'success');
+      await onPlanDeleted?.();
+    } catch (err) {
+      notify?.(`删除方案失败：${err?.message || '未知错误'}`, 'error');
+    } finally {
+      setDeletingPlan(false);
+    }
+  };
+
   if (!plan) {
     return (
       <div className="page-step viewer-step">
@@ -605,6 +636,29 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
   const totalQuantity = containers.reduce((sum, c) => sum + (Number(c.quantity) || 1), 0);
   const overallVolumeUtil = totalNominal ? totalLoadedVolume / totalNominal : null;
   const overallEffectiveUtil = totalEffective ? totalLoadedVolume / totalEffective : null;
+  const stabilityList = containers.map((c) => c.stability || {});
+  const hasStability = containers.length > 0 && stabilityList.some((s) => s && s.logic_only);
+  const hasStabilityCheck = hasStability && stabilityList.every((s) => s && s.logic_only);
+  const dimsAllOk = hasStabilityCheck && stabilityList.every((s) => s.dimensions_ok);
+  const antiFallAllOk = hasStabilityCheck && stabilityList.every((s) => s.anti_fall_ok);
+  const stabilityMode = plan?.options?.packing_mode || stabilityList.find((s) => s?.packing_mode)?.packing_mode || 'balanced';
+  const stabilityModeLabel = {
+    balanced: '多策略平衡（层铺稳定 + 紧凑立柱取优）',
+    layer_first: '层铺稳定优先（先底层再逐层）',
+    compact: '紧凑立柱（靠柜尾集中向上）',
+  }[stabilityMode] || stabilityMode;
+  const stabilityMinSupport = stabilityList.length
+    ? Math.min(...stabilityList.map((s) => Number(s?.min_support_ratio ?? 1)))
+    : null;
+  const stabilityRequiredSupport = stabilityList.length
+    ? Math.max(...stabilityList.map((s) => Number(s?.min_support_ratio_required ?? 0.8)))
+    : 0.8;
+  const stabilityFloating = stabilityList.reduce((sum, s) => sum + Number(s?.floating_count || 0), 0);
+  const stabilityBounds = stabilityList.reduce((sum, s) => sum + Number(s?.out_of_bounds_count || 0), 0);
+  const stabilityOverlaps = stabilityList.reduce((sum, s) => sum + Number(s?.overlap_count || 0), 0);
+  const stabilityHeavyLight = stabilityList.reduce((sum, s) => sum + Number(s?.heavy_over_light_count || 0), 0);
+  const stabilityStackMarks = stabilityList.reduce((sum, s) => sum + Number(s?.stack_confirm_count || 0), 0);
+  const stabilityCenterBad = stabilityList.reduce((sum, s) => sum + Number(s?.center_unsupported_count || 0), 0);
 
   return (
     <div className="page-step viewer-step">
@@ -649,6 +703,16 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
             <button type="button" className="btn btn-ghost" onClick={() => goRecommend?.()}>
               <Icon name="arrowLeft" size={16} />
               返回第三步更换方案
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-danger-text"
+              onClick={handleDeletePlan}
+              disabled={deletingPlan || Boolean(downloading)}
+              title="删除当前方案（不影响批次与货行）"
+            >
+              {deletingPlan ? <Spinner size={14} /> : null}
+              {deletingPlan ? '删除中' : '删除方案'}
             </button>
           </div>
         </div>
@@ -697,6 +761,70 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
         </div>
       </section>
 
+      {/* 三个硬目标：尺寸边界、纯逻辑防跌落、空间利用率 */}
+      {hasStability ? (
+        <section className="stability-grid" aria-label="装柜稳定与合规校验">
+          <article className={`stability-card ${dimsAllOk ? 'is-ok' : 'is-warn'}`}>
+            <header className="stability-head">
+              <span className="stability-index">01</span>
+              <div>
+                <strong>尺寸边界与重叠硬校验</strong>
+                <span>外包装尺寸逐一校验：不超柜、不重叠</span>
+              </div>
+              <span className={`badge ${dimsAllOk ? 'badge-ok' : 'badge-danger'}`}>{dimsAllOk ? '通过' : '异常'}</span>
+            </header>
+            <div className="stability-metrics">
+              <div><span>越出柜内</span><b>{stabilityBounds} 箱</b></div>
+              <div><span>箱体相互重叠</span><b>{stabilityOverlaps} 对</b></div>
+              <div><span>校验箱数</span><b>{fmtInt(totalLoadedCartons)} 箱</b></div>
+            </div>
+            <p className="stability-note">
+              单箱放入前按内长/内宽/内高逐项校验；尺寸放不下时不会硬塞，而是进入未装入清单并说明原因。当前结果{' '}
+              {dimsAllOk ? '全部箱体在柜内、无重叠' : '存在异常，请按下方提示检查'}。
+            </p>
+          </article>
+          <article className={`stability-card ${antiFallAllOk ? 'is-ok' : 'is-warn'}`}>
+            <header className="stability-head">
+              <span className="stability-index">02</span>
+              <div>
+                <strong>防跌落稳定 · 纯装柜逻辑</strong>
+                <span>不依赖绑带/绳索/网等任何外部加固</span>
+              </div>
+              <span className={`badge ${antiFallAllOk ? 'badge-ok' : 'badge-danger'}`}>{antiFallAllOk ? '通过' : '异常'}</span>
+            </header>
+            <div className="stability-metrics">
+              <div><span>最小底部支撑率</span><b>{stabilityMinSupport != null ? fmtPct(stabilityMinSupport, 0) : '—'}</b></div>
+              <div><span>重心投影不达标</span><b>{stabilityCenterBad} 箱</b></div>
+              <div><span>悬空/支撑不足</span><b>{stabilityFloating} 箱</b></div>
+              <div><span>重压轻</span><b>{stabilityHeavyLight} 对</b></div>
+              <div><span>堆码超限/确认标记</span><b>{stabilityStackMarks} 箱</b></div>
+              <div><span>支撑率下限</span><b>{fmtPct(stabilityRequiredSupport, 0)}</b></div>
+            </div>
+            <p className="stability-note">
+              装柜逻辑强制：每个离地箱的重心投影必须落在直接支撑面内、底部支撑率不低于下限、上方箱不得重于下方支撑箱、不可堆叠箱不承压、堆码层数不超上限。摆不下就换排序/换策略/换更大箱型，仍摆不下则列入未装入清单。
+            </p>
+          </article>
+          <article className={`stability-card ${hasStabilityCheck ? 'is-ok' : 'is-warn'}`}>
+            <header className="stability-head">
+              <span className="stability-index">03</span>
+              <div>
+                <strong>空间利用率与摆放策略</strong>
+                <span>多种排序与摆放方案试算后取优</span>
+              </div>
+              <span className="badge badge-info">纯逻辑稳定</span>
+            </header>
+            <div className="stability-metrics">
+              <div><span>公称容积利用率</span><b>{overallVolumeUtil != null ? fmtPct(overallVolumeUtil, 1) : '—'}</b></div>
+              <div><span>有效容积利用率</span><b>{overallEffectiveUtil != null ? fmtPct(overallEffectiveUtil, 1) : '—'}</b></div>
+              <div><span>装入 / 未装入</span><b>{fmtInt(totalLoadedCartons)} / {fmtInt(totalUnpacked)} 箱</b></div>
+            </div>
+            <p className="stability-note">
+              当前摆放策略：<b>{stabilityModeLabel}</b>。求解器按装入箱数、装入体积、堆码限制与支撑率综合取优；勾选卸货港顺序或供应商分区时，仍在各分区内执行同样的稳定硬校验。
+            </p>
+          </article>
+        </section>
+      ) : null}
+
       {/* 重心 / 健康度警告 */}
       {cgWarnings.length ? (
         <section className="cg-warning-card" role="alert">
@@ -706,7 +834,7 @@ export default function ViewerStep({ shipment, plan, suppliers, notify, goRecomm
             </span>
             <div>
               <strong>重心校验提示（{cgWarnings.length} 条）</strong>
-              <p>以下柜体重心超出建议范围。配重不均可能影响运输安全，请确认绑扎或调整重货分布后重新装柜。</p>
+              <p>以下柜体重心超出建议范围。请调整上下配重（重货/大箱放底层、轻货放上层）后重新装柜；防跌落由装柜逻辑保证，不依赖外部绑扎。</p>
             </div>
           </div>
           <ul className="cg-warning-list">

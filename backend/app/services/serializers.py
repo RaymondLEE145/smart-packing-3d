@@ -194,6 +194,10 @@ def _packed_item_dict(i: PackedItem) -> dict[str, Any]:
         "orig_length_cm": i.orig_length_cm, "orig_width_cm": i.orig_width_cm, "orig_height_cm": i.orig_height_cm,
         "rotation_code": i.rotation_code, "rotation_label": i.rotation_label, "weight_kg": i.weight_kg,
         "stackable": bool(i.stackable), "stack_confirm": bool(i.stack_confirm), "stack_note": i.stack_note,
+        "support_ratio": round(float(i.support_ratio if i.support_ratio is not None else 1.0), 4),
+        "support_centered": bool(i.support_centered if i.support_centered is not None else True),
+        "boxes_above": int(i.boxes_above or 0),
+        "stability_note": i.stability_note,
         "notes": i.notes, "product_name": i.product_name, "item_no": i.item_no, "carton_no": i.carton_no,
         "unload_port": i.unload_port, "zone": i.zone,
     }
@@ -210,6 +214,7 @@ def plan_container_dict(pc: PlanContainer) -> dict[str, Any]:
         "effective_utilization": pc.effective_utilization, "weight_utilization": pc.weight_utilization,
         "loaded_carton_count": pc.loaded_carton_count, "unpacked_count": pc.unpacked_count,
         "health": pc.health, "health_reasons": pc.health_reasons or [], "cg": pc.cg or {},
+        "stability": pc.stability or {},
         "stack_confirm_count": pc.stack_confirm_count, "notes": pc.notes or [],
         "quantity": 1,
     }

@@ -16,7 +16,7 @@ from app.bootstrap import DEFAULT_CONTAINER_TYPES  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
 from app.models import ContainerType  # noqa: E402
 from app.services.packing import (  # noqa: E402
-    ContainerSpec, PackBox, PackConfig, Placement, attempt_container, box_fits_any_container,
+    ContainerSpec, PackBox, PackConfig, Placement, _support_and_flags, attempt_container, box_fits_any_container,
     box_orientations, build_groups, compute_cg, oversize_message, grouping_note,
 )
 
@@ -334,23 +334,62 @@ def test_packer_respects_rotation_no_invert_weight_limits_and_stacking(client):
     att = attempt_container(specw, [_box(uid=f"w{i}", l=50, w=50, h=50, wt=60) for i in range(4)], {}, PackConfig())
     assert len(att.placements) == 1 and att.loaded_weight == 60
 
-    # non-stackable support must be flagged with confirm note, never silently hidden
+    # PURE LOADING-LOGIC STABILITY: non-stackable cartons never carry another carton (no "place then confirm").
     spec2 = ContainerSpec(id=None, code="TS", name="堆码柜", length=50, width=100, height=160, nominal_volume=0.8,
                           max_cargo_cbm=0.8, max_payload=1000, effective_load_factor=0.9)
     lower = _box(uid="low", l=50, w=100, h=40, wt=10, stackable=False)
     upper = _box(uid="up", l=50, w=100, h=40, wt=10, stackable=True)
     att = attempt_container(spec2, [lower, upper], {}, PackConfig(max_attempt_strategies=1, stack_max_layers=8))
-    assert len(att.placements) == 2
-    top = max(att.placements, key=lambda p: p.z)
-    assert top.stack_confirm is True and "不可堆叠" in top.stack_note and top.layer_no == 2
-    # layer limit exceeded -> flagged with confirm note
+    assert len(att.placements) == 1 and len(att.unplaced) == 1
+    assert all(not p.stack_confirm for p in att.placements) and all(p.layer_no == 1 for p in att.placements)
+    # layer limit is a hard cap: the 3rd+ layer is never placed (carton stays unplaced instead of being flagged)
     spec3 = ContainerSpec(id=None, code="TL", name="限层柜", length=50, width=100, height=200, nominal_volume=1.0,
                           max_cargo_cbm=1.0, max_payload=1000, effective_load_factor=1.0)
     boxes = [_box(uid=f"l{i}", l=50, w=100, h=40, wt=5) for i in range(5)]
     att = attempt_container(spec3, boxes, {}, PackConfig(max_attempt_strategies=1, stack_max_layers=2))
-    assert len(att.placements) == 5
-    flagged = [p for p in att.placements if p.layer_no > 2]
-    assert flagged and all(p.stack_confirm and "超过堆码层数上限2层" in p.stack_note for p in flagged)
+    assert len(att.placements) == 2 and len(att.unplaced) == 3
+    assert all(p.layer_no <= 2 for p in att.placements) and all(not p.stack_confirm for p in att.placements)
+    assert att.placements[0].support_ratio == 1.0 and att.placements[1].support_centered is True
+    # solver default must never produce "place first, confirm stack strength later" or heavy-on-light pairs
+    assert PackConfig().min_support_ratio == 0.80
+    assert PackConfig().packing_mode == "balanced"
+
+
+def test_support_logic_gates_reject_unsafe_placements():
+    """Direct checks of the pure-logic anti-fall gates (no straps/external fixing assumed)."""
+    cfg = PackConfig(min_support_ratio=0.80, stack_max_layers=2)
+
+    def support_placement(x, y, z, dx, dy, dz, layer=1, wt=10, stackable=True):
+        return Placement(box=_box(l=dx, w=dy, h=dz, wt=wt, stackable=stackable), x=x, y=y, z=z, dx=dx, dy=dy, dz=dz,
+                         rotation_code="0", rotation_label="不旋转", layer_no=layer, support_ratio=1.0, support_centered=True)
+
+    # full support, center over support, equal/lighter weight -> allowed at layer 2
+    placed = [support_placement(0, 0, 0, 100, 100, 40, layer=1, wt=10)]
+    ok = _support_and_flags(placed, 0, 0, 40, 50, 100, 20, True, cfg, 10)
+    assert ok[0] is True and ok[1] == 2 and ok[4] == 1.0 and ok[5] is True
+    # support area 80% but center of gravity falls in the gap between two supports -> rejected (would tip)
+    placed_gap = [support_placement(0, 0, 0, 40, 60, 40, wt=20), support_placement(60, 0, 0, 40, 60, 40, wt=20)]
+    gap = _support_and_flags(placed_gap, 0, 0, 40, 100, 60, 20, True, cfg, 15)
+    assert gap[0] is False and gap[4] == 0.8 and gap[5] is False
+    # support ratio below the 80% floor -> rejected
+    placed_small = [support_placement(0, 0, 0, 30, 60, 40, wt=20)]
+    low = _support_and_flags(placed_small, 0, 0, 40, 100, 60, 20, True, cfg, 15)
+    assert low[0] is False and low[4] == 0.3
+    # heavier carton on a lighter support -> rejected ("重不压轻", no straps to compensate)
+    placed_light = [support_placement(0, 0, 0, 100, 100, 40, wt=5)]
+    heavy = _support_and_flags(placed_light, 0, 0, 40, 50, 100, 20, True, cfg, 30)
+    assert heavy[0] is False
+    # support marked non-stackable -> anything above it is rejected
+    placed_no_stack = [support_placement(0, 0, 0, 100, 100, 40, wt=20, stackable=False)]
+    on_nonstack = _support_and_flags(placed_no_stack, 0, 0, 40, 50, 100, 20, True, cfg, 10)
+    assert on_nonstack[0] is False
+    # layer cap: a third layer on a two-layer support column is rejected
+    placed_two = [support_placement(0, 0, 0, 100, 100, 40, layer=1, wt=20), support_placement(0, 0, 40, 100, 100, 40, layer=2, wt=10)]
+    third = _support_and_flags(placed_two, 0, 0, 80, 50, 100, 20, True, cfg, 5)
+    assert third[0] is False
+    # no floating boxes: z>0 with no support -> rejected
+    empty = _support_and_flags([], 0, 0, 40, 50, 100, 20, True, cfg, 5)
+    assert empty[0] is False
 
 
 def test_cg_warnings_and_grouping_order():

@@ -19,7 +19,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -73,6 +73,13 @@ from .services.plan_service import (
     set_setting,
 )
 from .services.recommendation import RecommendationError
+from .services.removal import (
+    delete_line as remove_line,
+    delete_plan as remove_plan,
+    delete_shipment as remove_shipment,
+    delete_supplier as remove_supplier,
+    delete_upload_file as remove_upload_file,
+)
 from .services.serializers import (
     audit_dict,
     cargo_line_dict,
@@ -88,6 +95,7 @@ from .services.serializers import (
     upload_file_dict,
 )
 from .services.unified import (
+    build_blank_supplier_template,
     build_sample_supplier_template,
     build_unified_template,
     build_unified_workbook,
@@ -315,6 +323,11 @@ def update_supplier(supplier_id: int, payload: SupplierUpdate, request: Request,
         other = db.scalars(select(Supplier).where(func.lower(Supplier.name) == new_name.lower(), Supplier.id != s.id)).first()
         if other is not None:
             raise HTTPException(status_code=409, detail="供应商名称已存在")
+        if s.name != new_name:
+            # Keep denormalised display snapshots in sync. (CargoLine joins Supplier live, so it
+            # has no supplier_name column; packed/unpacked plan snapshots do store one.)
+            db.execute(update(PackedItem).where(PackedItem.supplier_id == s.id).values(supplier_name=new_name))
+            db.execute(update(UnpackedItem).where(UnpackedItem.supplier_id == s.id).values(supplier_name=new_name))
         s.name = new_name
     for k in ("code", "contact", "color", "notes"):
         if k in data:
@@ -323,6 +336,15 @@ def update_supplier(supplier_id: int, payload: SupplierUpdate, request: Request,
     db.commit()
     db.refresh(s)
     return supplier_dict(s)
+
+
+@app.delete("/api/suppliers/{supplier_id}", tags=["供应商"], summary="删除供应商及其名下文件/货行/模板/关联方案（批次中其他供应商数据保留）")
+def delete_supplier_api(supplier_id: int, request: Request, db: Session = Depends(get_db)):
+    s = _get_or_404(db, Supplier, supplier_id, "供应商")
+    result = remove_supplier(db, s)
+    _audit(db, request, "supplier.delete", "supplier", supplier_id, result)
+    db.commit()
+    return {"ok": True, "deleted": result, "message": "供应商及其名下数据已删除；其他供应商的数据不受影响。"}
 
 
 @app.get("/api/template-mappings", tags=["供应商"], summary="供应商字段别名映射列表")
@@ -535,6 +557,16 @@ def update_shipment(shipment_id: int, payload: ShipmentUpdate, request: Request,
     db.commit()
     db.refresh(s)
     return shipment_summary(db, s)
+
+
+@app.delete("/api/shipments/{shipment_id}", tags=["批次与统一箱单"], summary="删除整个批次（上传文件、货行、方案、任务与磁盘原文件）")
+def delete_shipment_api(shipment_id: int, request: Request, db: Session = Depends(get_db)):
+    s = _get_or_404(db, Shipment, shipment_id, "批次")
+    name = s.name
+    result = remove_shipment(db, s)
+    _audit(db, request, "shipment.delete", "shipment", shipment_id, result)
+    db.commit()
+    return {"ok": True, "deleted": result, "message": f"批次“{name}”及其全部文件、货行、方案已删除。"}
 
 
 @app.get("/api/shipments/{shipment_id}/unified-excel", tags=["批次与统一箱单"], summary="下载“我的统一箱单格式”Excel（按供应商叠加汇总）")
@@ -802,6 +834,15 @@ async def upload_files(
         raise
 
 
+@app.delete("/api/files/{file_id}", tags=["文件上传与任务"], summary="删除上传文件及其识别/合并货行与该批次方案（磁盘文件同步删除）")
+def delete_upload_file_api(file_id: int, request: Request, db: Session = Depends(get_db)):
+    f = _get_or_404(db, UploadFile, file_id, "上传文件")
+    result = remove_upload_file(db, f)
+    _audit(db, request, "file.delete", "upload_file", file_id, result)
+    db.commit()
+    return {"ok": True, "deleted": result, "message": "文件已删除，由它识别/合并的货行及该批次旧方案一并移除；请重新推荐。"}
+
+
 @app.get("/api/files/{file_id}/download", tags=["文件上传与任务"], summary="下载该上传项的原始文件（追溯用）")
 def download_uploaded_file(file_id: int, request: Request, db: Session = Depends(get_db)):
     f = _get_or_404(db, UploadFile, file_id, "上传文件")
@@ -822,6 +863,15 @@ def get_line(line_id: int, db: Session = Depends(get_db)):
     line = _get_or_404(db, CargoLine, line_id, "货行")
     sup = db.get(Supplier, line.supplier_id)
     return cargo_line_dict(line, sup.name if sup else None)
+
+
+@app.delete("/api/lines/{line_id}", tags=["统一货行"], summary="删除单条货行（该批次旧方案同步移除，避免3D/Excel引用已删货物）")
+def delete_line_api(line_id: int, request: Request, db: Session = Depends(get_db)):
+    line = _get_or_404(db, CargoLine, line_id, "货行")
+    result = remove_line(db, line)
+    _audit(db, request, "line.delete", "cargo_line", line_id, result)
+    db.commit()
+    return {"ok": True, "deleted": result, "message": "货行已删除，该批次旧方案同步移除；请重新推荐。"}
 
 
 @app.patch("/api/lines/{line_id}", tags=["统一货行"], summary="人工修正货行/确认箱数/选择采用标注值或推算值")
@@ -1009,6 +1059,16 @@ def pack(plan_id: int, request: Request, payload: PackRequest | None = None, db:
         raise HTTPException(status_code=500, detail=f"3D装柜失败：{exc}")
 
 
+@app.delete("/api/plans/{plan_id}", tags=["推荐与3D装柜"], summary="删除一个方案（推荐/装柜结果、柜型与逐箱数据）")
+def delete_plan_api(plan_id: int, request: Request, db: Session = Depends(get_db)):
+    plan = _get_or_404(db, Plan, plan_id, "方案")
+    shipment_id = plan.shipment_id
+    result = remove_plan(db, plan)
+    _audit(db, request, "plan.delete", "plan", plan_id, {**result, "shipment_id": shipment_id})
+    db.commit()
+    return {"ok": True, "deleted": result, "message": "方案已删除。"}
+
+
 @app.get("/api/plans/{plan_id}/excel", tags=["推荐与3D装柜"], summary="下载装柜方案多Sheet Excel（总方案/顺序指令/分层俯视图/明细/未装入/追溯/统一箱单）")
 def plan_excel(plan_id: int, request: Request, db: Session = Depends(get_db)):
     plan = _get_or_404(db, Plan, plan_id, "方案")
@@ -1021,7 +1081,13 @@ def plan_excel(plan_id: int, request: Request, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # templates
 # ---------------------------------------------------------------------------
-@app.get("/api/templates/sample", tags=["模板下载"], summary="下载示例供应商箱单模板（.xlsx）")
+@app.get("/api/templates/blank", tags=["模板下载"], summary="下载空白供应商箱单模板（.xlsx，无参考数据）")
+def download_blank_supplier_template():
+    data = build_blank_supplier_template()
+    return _xlsx_response(data, "空白供应商箱单模板.xlsx")
+
+
+@app.get("/api/templates/sample", tags=["模板下载"], summary="下载示例供应商箱单模板（.xlsx；开发自测用）")
 def template_sample():
     data = build_sample_supplier_template()
     return _xlsx_response(data, "示例供应商箱单模板.xlsx")

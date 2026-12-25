@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiForm, apiGet, apiPost } from '../api.js';
+import { apiDelete, apiForm, apiGet, apiPatch, apiPost } from '../api.js';
 import {
   ALLOWED_UPLOAD_EXTENSIONS,
   FILE_STATUS_LABEL,
@@ -215,8 +215,10 @@ export default function UploadStep({
   shipments,
   shipment,
   onSupplierCreated,
+  onSuppliersChanged,
   onUploadActivity,
   refreshShipmentById,
+  refreshAfterDeletion,
   openLines,
   notify,
 }) {
@@ -228,6 +230,11 @@ export default function UploadStep({
   const [newSupplierName, setNewSupplierName] = useState('');
   const [supplierError, setSupplierError] = useState('');
   const [creatingSupplier, setCreatingSupplier] = useState(false);
+  const [showEditSupplier, setShowEditSupplier] = useState(false);
+  const [editSupplier, setEditSupplier] = useState({ name: '', code: '', contact: '', color: '#122A44', notes: '' });
+  const [savingSupplier, setSavingSupplier] = useState(false);
+  const [deletingSupplier, setDeletingSupplier] = useState(false);
+  const [busyFileId, setBusyFileId] = useState(null);
 
   const [batchMode, setBatchMode] = useState(initialShipmentId ? 'existing' : 'new');
   const [existingShipmentId, setExistingShipmentId] = useState(initialShipmentId);
@@ -263,6 +270,21 @@ export default function UploadStep({
     if (shipments.some((item) => String(item.id) === String(existingShipmentId))) return;
     setExistingShipmentId(shipment?.id ? String(shipment.id) : String(shipments[0].id));
   }, [batchMode, existingShipmentId, shipment?.id, shipments]);
+
+  // 供应商新增/改名/删除后，保证“上传供应商”“映射供应商”仍然有效。
+  useEffect(() => {
+    if (!suppliers.length) {
+      if (selectedSupplierId) setSelectedSupplierId('');
+      if (mappingSupplierId) setMappingSupplierId('');
+      return;
+    }
+    if (!suppliers.some((s) => String(s.id) === String(selectedSupplierId))) {
+      setSelectedSupplierId(String(suppliers[0].id));
+    }
+    if (!suppliers.some((s) => String(s.id) === String(mappingSupplierId))) {
+      setMappingSupplierId(String(suppliers[0].id));
+    }
+  }, [suppliers, selectedSupplierId, mappingSupplierId]);
 
   const activeTaskCount = useMemo(
     () => taskRows.filter((row) => row.status !== 'done' && row.status !== 'failed').length,
@@ -356,6 +378,98 @@ export default function UploadStep({
   const handleSupplierSelect = (value) => {
     setSelectedSupplierId(value);
     if (value) setMappingSupplierId(value);
+  };
+
+  const selectedSupplier = useMemo(
+    () => suppliers.find((s) => String(s.id) === String(selectedSupplierId)) || null,
+    [suppliers, selectedSupplierId],
+  );
+
+  const openSupplierEdit = () => {
+    if (!selectedSupplier) return;
+    setSupplierError('');
+    setEditSupplier({
+      name: selectedSupplier.name || '',
+      code: selectedSupplier.code || '',
+      contact: selectedSupplier.contact || '',
+      color: selectedSupplier.color || '#122A44',
+      notes: selectedSupplier.notes || '',
+    });
+    setShowEditSupplier(true);
+    setShowNewSupplier(false);
+  };
+
+  const handleSaveSupplier = async () => {
+    if (!selectedSupplier) return;
+    setSupplierError('');
+    const name = String(editSupplier.name || '').trim();
+    if (!name) {
+      setSupplierError('供应商名称不能为空。');
+      return;
+    }
+    setSavingSupplier(true);
+    try {
+      await apiPatch(`/api/suppliers/${selectedSupplier.id}`, {
+        name,
+        code: editSupplier.code.trim() || null,
+        contact: editSupplier.contact.trim() || null,
+        color: editSupplier.color || null,
+        notes: editSupplier.notes.trim() || null,
+      });
+      await onSuppliersChanged?.();
+      setShowEditSupplier(false);
+      notify?.(`供应商“${name}”资料已保存。`, 'success');
+    } catch (err) {
+      setSupplierError(err?.message || '保存供应商失败');
+    } finally {
+      setSavingSupplier(false);
+    }
+  };
+
+  const handleDeleteSupplier = async () => {
+    if (!selectedSupplier) return;
+    const ok = window.confirm(
+      `确定删除供应商“${selectedSupplier.name}”吗？\n\n` +
+        '它名下的上传文件、识别/合并货行、字段别名模板，以及依赖这些货物的旧方案都会被删除；同一批次里其他供应商的数据和文件会保留。此操作不可恢复。',
+    );
+    if (!ok) return;
+    setSupplierError('');
+    setDeletingSupplier(true);
+    try {
+      const result = await apiDelete(`/api/suppliers/${selectedSupplier.id}`);
+      await onSuppliersChanged?.();
+      setShowEditSupplier(false);
+      notify?.(result?.message || '供应商及其名下数据已删除。', 'success');
+    } catch (err) {
+      setSupplierError(err?.message || '删除供应商失败');
+    } finally {
+      setDeletingSupplier(false);
+    }
+  };
+
+  const handleDeleteUploadFile = async (file) => {
+    if (!file?.id) return;
+    const ok = window.confirm(
+      `确定删除文件“${file.original_filename}”吗？\n\n` +
+        '该文件识别出的货行或合并进该文件的货行会被移除，当前批次的旧方案也会全部删除（避免 3D/Excel 继续引用已删货物），需要重新推荐。文件原文件也会从服务器磁盘删除。',
+    );
+    if (!ok) return;
+    setBusyFileId(file.id);
+    setFormError('');
+    try {
+      const result = await apiDelete(`/api/files/${file.id}`);
+      notify?.(result?.message || '文件已删除。', 'success');
+      if (result?.deleted?.shipment_deleted) {
+        await refreshAfterDeletion?.(null);
+      } else {
+        await refreshAfterDeletion?.(shipment?.id);
+      }
+      setMappingVersion((v) => v + 1);
+    } catch (err) {
+      setFormError(err?.message || '删除文件失败');
+    } finally {
+      setBusyFileId(null);
+    }
   };
 
   const handleTaskUpdate = useCallback((key, task) => {
@@ -543,12 +657,22 @@ export default function UploadStep({
                     className="btn btn-secondary"
                     onClick={() => {
                       setShowNewSupplier((v) => !v);
+                      setShowEditSupplier(false);
                       setSupplierError('');
                     }}
                     disabled={uploading}
                   >
                     <Icon name="plus" size={15} />
                     {showNewSupplier ? '收起' : '新建供应商'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => (showEditSupplier ? setShowEditSupplier(false) : openSupplierEdit())}
+                    disabled={!selectedSupplier || uploading || deletingSupplier}
+                  >
+                    <Icon name="edit" size={14} />
+                    {showEditSupplier ? '收起编辑' : '编辑 / 删除'}
                   </button>
                 </div>
                 {!suppliers.length ? (
@@ -568,7 +692,7 @@ export default function UploadStep({
                       className="input"
                       value={newSupplierName}
                       maxLength={160}
-                      placeholder="例如：明辉家具厂"
+                      placeholder="请输入你实际使用的供应商名称"
                       onChange={(event) => setNewSupplierName(event.target.value)}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' && !creatingSupplier) handleCreateSupplier();
@@ -592,6 +716,100 @@ export default function UploadStep({
                   ) : (
                     <div className="field-hint">新建后会自动选中，并用该供应商保存字段别名映射。</div>
                   )}
+                </div>
+              ) : null}
+              {showEditSupplier && selectedSupplier ? (
+                <div className="supplier-edit-box">
+                  <div className="supplier-edit-head">
+                    <strong>编辑供应商 · {selectedSupplier.name}</strong>
+                    <span className="field-hint">修改会同步到该供应商的货行显示和后续推荐</span>
+                  </div>
+                  <div className="supplier-edit-grid">
+                    <div className="field">
+                      <label htmlFor="edit-supplier-name">供应商名称 *</label>
+                      <input
+                        id="edit-supplier-name"
+                        className="input"
+                        value={editSupplier.name}
+                        maxLength={160}
+                        onChange={(event) => setEditSupplier((prev) => ({ ...prev, name: event.target.value }))}
+                        disabled={savingSupplier || deletingSupplier}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="edit-supplier-code">供应商编码 / 简称</label>
+                      <input
+                        id="edit-supplier-code"
+                        className="input"
+                        value={editSupplier.code}
+                        maxLength={64}
+                        onChange={(event) => setEditSupplier((prev) => ({ ...prev, code: event.target.value }))}
+                        disabled={savingSupplier || deletingSupplier}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="edit-supplier-contact">联系人 / 联系方式</label>
+                      <input
+                        id="edit-supplier-contact"
+                        className="input"
+                        value={editSupplier.contact}
+                        maxLength={200}
+                        onChange={(event) => setEditSupplier((prev) => ({ ...prev, contact: event.target.value }))}
+                        disabled={savingSupplier || deletingSupplier}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="edit-supplier-color">识别颜色</label>
+                      <div className="supplier-color-row">
+                        <input
+                          id="edit-supplier-color"
+                          type="color"
+                          className="color-input"
+                          value={editSupplier.color || '#122A44'}
+                          onChange={(event) => setEditSupplier((prev) => ({ ...prev, color: event.target.value }))}
+                          disabled={savingSupplier || deletingSupplier}
+                        />
+                        <span className="field-hint">3D 箱体与表格供应商标签使用此颜色</span>
+                      </div>
+                    </div>
+                    <div className="field supplier-edit-notes">
+                      <label htmlFor="edit-supplier-notes">备注</label>
+                      <textarea
+                        id="edit-supplier-notes"
+                        className="input textarea"
+                        rows={2}
+                        value={editSupplier.notes}
+                        onChange={(event) => setEditSupplier((prev) => ({ ...prev, notes: event.target.value }))}
+                        disabled={savingSupplier || deletingSupplier}
+                      />
+                    </div>
+                  </div>
+                  <div className="supplier-edit-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={handleSaveSupplier}
+                      disabled={savingSupplier || deletingSupplier}
+                    >
+                      {savingSupplier ? <Spinner size={13} /> : <Icon name="check" size={14} />}
+                      {savingSupplier ? '保存中' : '保存修改'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={handleDeleteSupplier}
+                      disabled={savingSupplier || deletingSupplier || uploading}
+                    >
+                      {deletingSupplier ? <Spinner size={13} /> : null}
+                      {deletingSupplier ? '删除中' : '删除供应商及其数据'}
+                    </button>
+                    <span className="field-hint">删除供应商会一并删除它的模板、文件、货行和旧方案；其他供应商数据保留。</span>
+                  </div>
+                  {supplierError ? (
+                    <div className="field-error" role="alert">
+                      {supplierError}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -649,7 +867,7 @@ export default function UploadStep({
                     className="input"
                     value={newShipmentName}
                     maxLength={200}
-                    placeholder="留空将自动命名，例如“明辉家具厂 · 箱单 批次”"
+                    placeholder="请输入批次名称；留空将自动命名"
                     onChange={(event) => setNewShipmentName(event.target.value)}
                     disabled={uploading}
                   />
@@ -900,6 +1118,7 @@ export default function UploadStep({
                       <th>置信度</th>
                       <th>解析引擎 / OCR</th>
                       <th>失败原因</th>
+                      <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -940,6 +1159,18 @@ export default function UploadStep({
                           </td>
                           <td className={file.error ? 'text-danger cell-message' : 'muted cell-message'}>
                             {file.error || '—'}
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-xs"
+                              onClick={() => handleDeleteUploadFile(file)}
+                              disabled={busyFileId === file.id || activeTaskCount > 0}
+                              title={activeTaskCount > 0 ? '有解析任务进行中，完成后再删除文件' : '删除该上传文件及其识别/合并货行和旧方案'}
+                            >
+                              {busyFileId === file.id ? <Spinner size={12} /> : null}
+                              {busyFileId === file.id ? '删除中' : '删除'}
+                            </button>
                           </td>
                         </tr>
                       );
@@ -1012,16 +1243,16 @@ export default function UploadStep({
               </li>
             </ul>
             <div className="guide-links">
-              <a className="btn btn-copper btn-sm" href="/api/templates/sample">
+              <a className="btn btn-copper btn-sm" href="/api/templates/blank">
                 <Icon name="download" size={15} />
-                下载示例箱单模板
+                下载空白箱单模板
               </a>
               <a className="btn btn-secondary btn-sm" href="/api/templates/unified">
                 <Icon name="download" size={15} />
                 下载我的统一箱单模板
               </a>
             </div>
-            <p className="guide-note">首次使用建议先下载示例模板上传，完整体验“上传 → 统一货行 → 推荐 → 3D装柜”。</p>
+            <p className="guide-note">空白模板只有表头与填写说明，不含任何参考数据；可按你的供应商实际列名直接上传原始箱单，系统会学习字段别名。</p>
           </section>
 
           <section className="card card-pad pipeline-card">

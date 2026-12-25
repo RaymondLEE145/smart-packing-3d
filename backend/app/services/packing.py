@@ -92,18 +92,37 @@ class ContainerSpec:
         )
 
 
+PACKING_MODES = ("balanced", "layer_first", "compact")
+PACKING_MODE_LABELS = {
+    "balanced": "多策略平衡（层铺稳定 + 紧凑立柱取优）",
+    "layer_first": "层铺稳定优先（先铺满底层再逐层向上）",
+    "compact": "紧凑立柱优先（靠柜尾集中堆叠）",
+}
+
+
 @dataclass
 class PackConfig:
     stack_max_layers: int = 8
-    min_support_ratio: float = 0.55
+    # Anti-fall is guaranteed purely by placement logic (no straps / external securing):
+    #   * at least 80% of a raised carton's base is supported by direct supports,
+    #   * its centre-of-gravity projection lies inside a direct supporting top face,
+    #   * the upper carton is not heavier than the heaviest direct support beneath it,
+    #   * non-stackable cartons never carry another carton,
+    #   * the configured layer limit is a hard cap.
+    min_support_ratio: float = 0.80
     max_attempt_strategies: int = 6
+    packing_mode: str = "balanced"
 
     @classmethod
     def from_options(cls, options: dict[str, Any], defaults: dict[str, Any] | None = None) -> "PackConfig":
         d = defaults or {}
+        mode = str(options.get("packing_mode") or d.get("packing_mode") or "balanced")
+        if mode not in PACKING_MODES:
+            mode = "balanced"
         return cls(
             stack_max_layers=int(options.get("stack_max_layers") or d.get("stack_max_layers") or 8),
-            min_support_ratio=float(options.get("min_support_ratio") or d.get("min_support_ratio") or 0.55),
+            min_support_ratio=float(options.get("min_support_ratio") or d.get("min_support_ratio") or 0.80),
+            packing_mode=mode,
         )
 
 
@@ -121,6 +140,9 @@ class Placement:
     layer_no: int = 1
     stack_confirm: bool = False
     stack_note: str = ""
+    support_ratio: float = 1.0
+    support_centered: bool = True
+    boxes_above: int = 0
     notes: str = ""
     zone: str = ""
     local_step_no: int = 0
@@ -138,6 +160,7 @@ class ContainerAttempt:
     strategy_index: int = 0
     strategy_label: str = ""
     notes: list[str] = field(default_factory=list)
+    config: "PackConfig | None" = None
 
     @property
     def loaded_volume(self) -> float:
@@ -369,13 +392,29 @@ def _prune_eps(eps: list[tuple[float, float, float]], spec: ContainerSpec, x_off
 
 def _support_and_flags(
     placed: list[Placement], x: float, y: float, z: float, dx: float, dy: float, dz: float,
-    stackable: bool, cfg: PackConfig,
-) -> tuple[bool, int, bool, str]:
-    """Check support & stacking rules. Returns (valid, layer, stack_confirm, stack_note)."""
+    stackable: bool, cfg: PackConfig, box_weight: float | None = None,
+) -> tuple[bool, int, bool, str, float, bool]:
+    """Pure loading-logic stability gate (NO straps / external securing assumed).
+
+    Returns (valid, layer, stack_confirm, stack_note, support_ratio, support_centered).
+    A carton above the floor is only accepted when ALL of these hold:
+      * support_ratio >= cfg.min_support_ratio (support area under its base);
+      * its centre-of-gravity projection lies inside a direct supporting top face;
+      * it is not heavier than the lightest direct support beneath it (heavier must not sit on lighter);
+      * no supporting carton beneath is marked non-stackable;
+      * its stack layer does not exceed the configured hard cap.
+    When a placement would violate any rule it is rejected outright; the carton is never
+    placed and "confirmed later". Such cartons stay unplaced and are reported explicitly.
+    stack_confirm is retained only for API compatibility; the solver never emits a "place
+    then ask for confirmation" state.
+    """
     if z <= 0.01:
-        return True, 1, False, ""
+        return True, 1, False, "", 1.0, True
+    sx, sy = x + dx / 2.0, y + dy / 2.0
     support_area = 0.0
     below: list[Placement] = []
+    direct: list[Placement] = []
+    support_rects: list[tuple[float, float, float, float]] = []
     for p in placed:
         if p.z + p.dz > z + 0.02:
             continue
@@ -385,26 +424,46 @@ def _support_and_flags(
             continue
         below.append(p)
         if abs(p.z + p.dz - z) <= 0.05:
+            direct.append(p)
             support_area += ox * oy
-    if support_area < cfg.min_support_ratio * dx * dy - 1e-4:
-        return False, 0, False, ""
+            support_rects.append((max(x, p.x), min(x + dx, p.x + p.dx), max(y, p.y), min(y + dy, p.y + p.dy)))
+    support_ratio = support_area / max(dx * dy, 1e-9)
+    if not direct or support_ratio < cfg.min_support_ratio - 1e-4:
+        return False, 0, False, "", support_ratio, False
+    centered = any(r[0] - 1e-6 <= sx <= r[1] + 1e-6 and r[2] - 1e-6 <= sy <= r[3] + 1e-6 for r in support_rects)
+    if not centered:
+        # Centre of gravity outside every direct support face -> would tip over; never auto-place.
+        return False, 0, False, "", support_ratio, False
     layer = (max((p.layer_no for p in below), default=0) or 0) + 1
-    confirm = False
-    notes: list[str] = []
+    # Hard cap on stacking layers (no "place first, confirm later").
     if layer > cfg.stack_max_layers:
-        confirm = True
-        notes.append(f"超过堆码层数上限{cfg.stack_max_layers}层（本箱第{layer}层），需确认堆码强度")
+        return False, 0, False, "", support_ratio, False
+    # A carton marked non-stackable must never carry any carton above it.
     if any(not p.box.stackable for p in below):
-        confirm = True
-        notes.append("下方存在不可堆叠箱体，需确认堆码强度")
-    return True, layer, confirm, "；".join(notes)
+        return False, 0, False, "", support_ratio, False
+    # Heavier cartons must not sit on lighter supports (no straps to compensate).
+    support_weights = [float(p.box.weight) for p in direct if p.box.weight is not None]
+    if support_weights:
+        lightest_support = min(support_weights)
+        if box_weight is not None and float(box_weight) > lightest_support * 1.10 + 1.0:
+            return False, 0, False, "", support_ratio, False
+    return True, layer, False, "", support_ratio, True
 
 
 def _pack_slice(
     spec: ContainerSpec, boxes: list[PackBox], x_offset: float, cfg: PackConfig,
-    used_vol: float, used_wt: float,
+    used_vol: float, used_wt: float, mode: str = "layer",
 ) -> tuple[list[Placement], list[PackBox], float, float, float]:
-    """Greedy extreme-point placement of boxes in [x_offset, spec.length]."""
+    """Greedy extreme-point placement of boxes in [x_offset, spec.length].
+
+    mode="layer":  fill the lowest supported level first (z, then x): realistic layer-by-layer
+                   loading; heavy/large boxes still come first in the order and land on the floor.
+    mode="column": fill from the tail wall forward and stack upward (x, then z): compact wall
+                   loading that can squeeze more into irregular leftovers.
+
+    In both modes a box above the floor must pass the anti-fall checks: >= min_support_ratio
+    of its base supported, and its centre-of-gravity projection inside a direct support face.
+    """
     if x_offset >= spec.length - 1e-6 or not boxes:
         return [], list(boxes), used_vol, used_wt, x_offset
     eps: list[tuple[float, float, float]] = [(x_offset, 0.0, 0.0)]
@@ -416,14 +475,17 @@ def _pack_slice(
         if used_vol + vol > spec.effective_volume + 1e-5 or used_wt + box.weight > spec.max_payload + 1e-5:
             unplaced.append(box)
             continue
+        # Never rotate a carton off the vertical axis unless allow_invert is set, and never
+        # swap L/W when allow_rotate_90 is false: box_orientations() already enforces that.
+        oris = box_orientations(box)
         best = None  # (score, Placement)
-        for dx, dy, dz, code, label in box_orientations(box):
-            if dx > spec.length - x_offset + 1e-6 or dy > spec.width + 1e-6 or dz > spec.height + 1e-6:
+        for (x, y, z) in eps:
+            if x < x_offset - 1e-6:
                 continue
-            for (x, y, z) in eps:
+            for dx, dy, dz, code, label in oris:
                 if x + dx > spec.length + 1e-5 or y + dy > spec.width + 1e-5 or z + dz > spec.height + 1e-5:
                     continue
-                if x < x_offset - 1e-6:
+                if dx > spec.length - x_offset + 1e-6 or dy > spec.width + 1e-6 or dz > spec.height + 1e-6:
                     continue
                 # collision check
                 collision = False
@@ -435,17 +497,22 @@ def _pack_slice(
                         break
                 if collision:
                     continue
-                valid, layer, confirm, stack_note = _support_and_flags(
-                    placed, x, y, z, dx, dy, dz, box.stackable, cfg
+                valid, layer, confirm, stack_note, support_ratio, support_centered = _support_and_flags(
+                    placed, x, y, z, dx, dy, dz, box.stackable, cfg, box.weight
                 )
                 if not valid:
                     continue
-                score = (1 if confirm else 0, round(x, 2), round(z, 2), round(y, 2), round(dz, 2), code)
+                if mode == "column":
+                    score = (1 if confirm else 0, round(x, 2), round(z, 2), round(y, 2), round(dz, 2), -round(support_ratio, 2), code)
+                else:
+                    # lowest level first, then tail -> door, then left -> right; prefer more support
+                    score = (1 if confirm else 0, round(z, 2), round(x, 2), round(y, 2), -round(support_ratio, 2), round(dz, 2), code)
                 if best is None or score < best[0]:
                     best = (score, Placement(
                         box=box, x=round(x, 4), y=round(y, 4), z=round(z, 4),
                         dx=dx, dy=dy, dz=dz, rotation_code=code, rotation_label=label,
                         layer_no=layer, stack_confirm=confirm, stack_note=stack_note,
+                        support_ratio=round(support_ratio, 4), support_centered=support_centered,
                     ))
         if best is None:
             unplaced.append(box)
@@ -477,21 +544,36 @@ def _pack_slice(
     return placed, unplaced, used_vol, used_wt, cur_len
 
 
-def _attempt_flat(spec: ContainerSpec, boxes: list[PackBox], options: dict[str, Any], cfg: PackConfig, strategy: int) -> ContainerAttempt:
+def _strategy_plan(cfg: PackConfig) -> list[tuple[int, str]]:
+    """Strategies to try for the chosen packing mode: (ordering strategy index, placement mode)."""
+    if cfg.packing_mode == "layer_first":
+        return [(0, "layer"), (1, "layer"), (2, "layer"), (5, "layer")]
+    if cfg.packing_mode == "compact":
+        return [(2, "column"), (3, "column"), (4, "column"), (0, "column")]
+    return [(0, "layer"), (1, "layer"), (2, "layer"), (5, "layer"), (3, "column"), (4, "column")]
+
+
+def _mode_word(mode: str) -> str:
+    return "层铺：先铺满底层再逐层向上" if mode == "layer" else "立柱：靠柜尾集中向上堆叠"
+
+
+def _attempt_flat(spec: ContainerSpec, boxes: list[PackBox], options: dict[str, Any], cfg: PackConfig,
+                  strategy: int, mode: str = "layer") -> ContainerAttempt:
     ordered = sort_boxes(boxes, strategy)
-    placed, unplaced, _uv, _uw, _mx = _pack_slice(spec, ordered, 0.0, cfg, 0.0, 0.0)
+    placed, unplaced, _uv, _uw, _mx = _pack_slice(spec, ordered, 0.0, cfg, 0.0, 0.0, mode)
+    base = STRATEGY_LABELS[strategy % len(STRATEGY_LABELS)]
     if strategy == 0:
-        note = "默认顺序：重货/大箱优先，自柜尾向柜门、自下而上码放"
-    elif strategy < len(STRATEGY_LABELS):
-        note = f"采用“{STRATEGY_LABELS[strategy]}”策略重排（调整原因：提高装载率或减少堆码确认）"
+        note = f"默认顺序：重货/大箱优先，自柜尾向柜门、自下而上；{_mode_word(mode)}"
     else:
-        note = "采用多策略启发式重排"
+        note = f"采用“{base}”排序 + {_mode_word(mode)}（调整原因：提高装载率/稳定性或减少堆码确认）"
     for p in placed:
         p.notes = note
-    return ContainerAttempt(spec, placed, unplaced, strategy, STRATEGY_LABELS[strategy % len(STRATEGY_LABELS)], [note])
+    label = f"{base} · {'层铺' if mode == 'layer' else '立柱'}"
+    return ContainerAttempt(spec, placed, unplaced, strategy, label, [note], cfg)
 
 
-def _attempt_grouped(spec: ContainerSpec, boxes: list[PackBox], options: dict[str, Any], cfg: PackConfig, strategy: int) -> ContainerAttempt:
+def _attempt_grouped(spec: ContainerSpec, boxes: list[PackBox], options: dict[str, Any], cfg: PackConfig,
+                     strategy: int, mode: str = "layer") -> ContainerAttempt:
     groups = build_groups(boxes, options)
     cursor = 0.0
     used_vol = 0.0
@@ -502,43 +584,64 @@ def _attempt_grouped(spec: ContainerSpec, boxes: list[PackBox], options: dict[st
     notes = [summary] if summary else []
     for key, label, grp_boxes in groups:
         ordered = sort_boxes(grp_boxes, strategy)
-        placed, unplaced, used_vol, used_wt, new_cursor = _pack_slice(spec, ordered, cursor, cfg, used_vol, used_wt)
+        placed, unplaced, used_vol, used_wt, new_cursor = _pack_slice(spec, ordered, cursor, cfg, used_vol, used_wt, mode)
         cursor = max(cursor, new_cursor)
         unplaced_all.extend(unplaced)
-        zone_note = f"分区约束：{label}（{summary}）；本箱归入 {label}"
+        zone_note = f"分区约束：{label}（{summary}）；本箱归入 {label}；{_mode_word(mode)}"
         for p in placed:
             p.zone = label
             p.notes = zone_note
         placements.extend(placed)
-    return ContainerAttempt(spec, placements, unplaced_all, strategy, STRATEGY_LABELS[strategy % len(STRATEGY_LABELS)], notes)
+    return ContainerAttempt(spec, placements, unplaced_all, strategy,
+                            f"{STRATEGY_LABELS[strategy % len(STRATEGY_LABELS)]} · {'层铺' if mode == 'layer' else '立柱'}", notes, cfg)
+
+
+def _annotate_loads(attempt: ContainerAttempt) -> None:
+    """Record how many cartons sit above each carton (informational, pure geometry)."""
+    placed = attempt.placements
+    for p in placed:
+        above = 0
+        for q in placed:
+            if q is p:
+                continue
+            if q.z < p.z + p.dz - 0.02:
+                continue
+            ox = _overlap(p.x, p.x + p.dx, q.x, q.x + q.dx)
+            oy = _overlap(p.y, p.y + p.dy, q.y, q.y + q.dy)
+            if ox > 1e-5 and oy > 1e-5:
+                above += 1
+        p.boxes_above = above
 
 
 def attempt_container(spec: ContainerSpec, boxes: list[PackBox], options: dict[str, Any], cfg: PackConfig) -> ContainerAttempt:
-    """Best effort of several heuristics for one container."""
+    """Best effort of several heuristics for one container (ordering x placement mode)."""
     if not boxes:
-        return ContainerAttempt(spec, [], [], 0, STRATEGY_LABELS[0], [])
+        return ContainerAttempt(spec, [], [], 0, STRATEGY_LABELS[0], [], cfg)
     grouped = grouping_enabled(options)
     best: ContainerAttempt | None = None
     best_key: tuple | None = None
-    max_strategies = max(1, min(cfg.max_attempt_strategies, len(STRATEGY_LABELS)))
-    for s in range(max_strategies):
-        attempt = _attempt_grouped(spec, boxes, options, cfg, s) if grouped else _attempt_flat(spec, boxes, options, cfg, s)
+    plan = _strategy_plan(cfg)[: max(1, min(cfg.max_attempt_strategies, len(STRATEGY_LABELS)))]
+    for order_idx, (s, mode) in enumerate(plan):
+        attempt = _attempt_grouped(spec, boxes, options, cfg, s, mode) if grouped else _attempt_flat(spec, boxes, options, cfg, s, mode)
         stack_flags = sum(1 for p in attempt.placements if p.stack_confirm)
+        min_support = min((p.support_ratio for p in attempt.placements if p.layer_no > 1), default=1.0)
         key = (
             len(attempt.placements),
             round(attempt.loaded_volume, 4),
             round(attempt.loaded_weight, 2),
             -stack_flags,
-            -s,
+            round(min_support, 3),
+            -order_idx,
         )
         if best_key is None or key > best_key:
             best_key = key
             best = attempt
-        # A strategy that places every carton without any stack-strength confirmation
-        # is already optimal; no need to run the remaining heuristics.
+        # Placing every carton without any stack-strength confirmation is already
+        # optimal for this container; no need to run the remaining candidates.
         if len(attempt.placements) == len(boxes) and stack_flags == 0:
             break
     assert best is not None
+    _annotate_loads(best)
     return best
 
 
@@ -575,7 +678,7 @@ def compute_cg(spec: ContainerSpec, placements: list[Placement]) -> dict[str, An
     if vertical_pct > 60.0 + 1e-6:
         warnings.append({
             "code": "cg_vertical", "level": "warning",
-            "message": f"整柜重心高度位于距底面 {vertical_pct:.1f}% 处（偏高），请确认绑扎与堆码稳定",
+            "message": f"整柜重心高度位于距底面 {vertical_pct:.1f}% 处（偏高），请调整上下配重（重货/大箱放底层、轻货放上层）后重新装柜",
         })
     return {
         "x_cm": round(cx, 2), "y_cm": round(cy, 2), "z_cm": round(cz, 2),
@@ -588,12 +691,114 @@ def compute_cg(spec: ContainerSpec, placements: list[Placement]) -> dict[str, An
     }
 
 
+def compute_stability(spec: ContainerSpec, placed: list[Placement], cfg: PackConfig, cg: dict[str, Any]) -> dict[str, Any]:
+    """Post-solve anti-fall / dimension audit for one container.
+
+    Hard guarantees: every carton inside the inner dimensions, no overlaps, every carton
+    above the floor supported over >= min_support_ratio of its base with its centre-of-gravity
+    projection inside a direct support face. Soft indicators: stacking confirmations,
+    heavy-over-light pairs, overall centre-of-gravity warnings. No external securing
+    (straps, nets, dunnage bags) is assumed anywhere in this check.
+    """
+    n = len(placed)
+    out_of_bounds = 0
+    overlap_count = 0
+    floating = 0
+    center_bad = 0
+    heavy_over_light = 0
+    support_ratios: list[float] = []
+    max_layer = 0
+    for i, p in enumerate(placed):
+        if (p.x < -1e-5 or p.y < -1e-5 or p.z < -1e-5 or
+                p.x + p.dx > spec.length + 1e-4 or p.y + p.dy > spec.width + 1e-4 or p.z + p.dz > spec.height + 1e-4):
+            out_of_bounds += 1
+        max_layer = max(max_layer, p.layer_no)
+        if p.layer_no > 1 or p.z > 0.01:
+            support_ratios.append(float(p.support_ratio))
+            if p.support_ratio < cfg.min_support_ratio - 1e-4 or not p.support_centered:
+                floating += 1
+            if not p.support_centered:
+                center_bad += 1
+        for q in placed[i + 1:]:
+            ox = _overlap(p.x, p.x + p.dx, q.x, q.x + q.dx)
+            oy = _overlap(p.y, p.y + p.dy, q.y, q.y + q.dy)
+            oz = _overlap(p.z, p.z + p.dz, q.z, q.z + q.dz)
+            if ox > 1e-5 and oy > 1e-5 and oz > 1e-5:
+                overlap_count += 1
+            if ox > 1e-5 and oy > 1e-5:
+                w_p, w_q = p.box.weight, q.box.weight
+                if q.z >= p.z + p.dz - 0.02 and w_q > w_p * 1.25 + 5:
+                    heavy_over_light += 1
+                elif p.z >= q.z + q.dz - 0.02 and w_p > w_q * 1.25 + 5:
+                    heavy_over_light += 1
+    stack_confirm_count = sum(1 for p in placed if p.stack_confirm)
+    support_min = min(support_ratios) if support_ratios else 1.0
+    support_avg = (sum(support_ratios) / len(support_ratios)) if support_ratios else 1.0
+    cg_warnings = list(cg.get("warnings") or [])
+    cg_ok = bool(cg.get("within_limits", True))
+    reasons: list[str] = []
+    if n == 0:
+        score = 0
+        level = "risk"
+        reasons.append("空柜，无装柜稳定性可言")
+    else:
+        score = 100
+        score -= out_of_bounds * 35 + overlap_count * 35
+        score -= floating * 20 + center_bad * 20
+        score -= stack_confirm_count * 6 + heavy_over_light * 4 + len(cg_warnings) * 5
+        if support_ratios and support_avg < 0.9:
+            score -= (0.9 - support_avg) * 60
+        score = int(max(0, min(100, round(score))))
+        if out_of_bounds or overlap_count:
+            reasons.append(f"尺寸/重叠校验异常：越界 {out_of_bounds} 箱、重叠 {overlap_count} 对")
+        if floating:
+            reasons.append(f"{floating} 箱支撑不足或重心投影未落入支撑面（防跌落校验未通过）")
+        if stack_confirm_count:
+            reasons.append(f"{stack_confirm_count} 箱存在堆码确认标记（纯逻辑求解不应出现，请检查）")
+        if heavy_over_light:
+            reasons.append(f"{heavy_over_light} 对上下相邻箱存在重压轻（纯逻辑求解不应出现，请检查）")
+        if cg_warnings:
+            reasons.append("整柜重心校验有 " + str(len(cg_warnings)) + " 项黄色提醒")
+        if score >= 85 and not out_of_bounds and not overlap_count and not floating and not center_bad:
+            level = "stable"
+        elif score >= 65 and not out_of_bounds and not overlap_count and not center_bad:
+            level = "attention"
+        else:
+            level = "risk"
+    return {
+        "score": score,
+        "level": level,
+        "label": {"stable": "稳定", "attention": "需关注", "risk": "有风险"}.get(level, level),
+        "boxes_checked": n,
+        "packing_mode": cfg.packing_mode,
+        "logic_only": True,
+        "external_fixation_assumed": False,
+        "rules": ["重心投影必须落在直接支撑面内", "底部支撑率不低于下限", "重不压轻（上方箱不得重于下方支撑箱）", "不可堆叠箱不得承压", "堆码层数不超上限"],
+        "min_support_ratio_required": round(cfg.min_support_ratio, 4),
+        "min_support_ratio": round(support_min, 4),
+        "avg_support_ratio": round(support_avg, 4),
+        "max_layers": max_layer,
+        "out_of_bounds_count": out_of_bounds,
+        "overlap_count": overlap_count,
+        "floating_count": floating,
+        "center_unsupported_count": center_bad,
+        "heavy_over_light_count": heavy_over_light,
+        "stack_confirm_count": stack_confirm_count,
+        "cg_ok": cg_ok,
+        "dimensions_ok": out_of_bounds == 0 and overlap_count == 0,
+        "anti_fall_ok": floating == 0 and center_bad == 0,
+        "reasons": reasons,
+    }
+
+
 def summarize_attempt(attempt: ContainerAttempt) -> dict[str, Any]:
     spec = attempt.spec
     placed = attempt.placements
     vol = attempt.loaded_volume
     wt = attempt.loaded_weight
     cg = compute_cg(spec, placed)
+    cfg = attempt.config or PackConfig()
+    stability = compute_stability(spec, placed, cfg, cg)
     vol_util = vol / spec.nominal_volume if spec.nominal_volume else 0.0
     eff_util = vol / spec.effective_volume if spec.effective_volume else 0.0
     wt_util = wt / spec.max_payload if spec.max_payload else 0.0
@@ -620,6 +825,14 @@ def summarize_attempt(attempt: ContainerAttempt) -> dict[str, Any]:
         yellow.append(w["message"])
     if eff_util > 0.985:
         yellow.append(f"有效容积利用率 {eff_util*100:.1f}%，已接近方案有效容积上限")
+    if placed and not stability["dimensions_ok"]:
+        red.append("尺寸/重叠校验未通过：" + "；".join(stability["reasons"]))
+    elif placed and not stability["anti_fall_ok"]:
+        red.append("防跌落校验未通过：" + "；".join(stability["reasons"]))
+    elif placed and stability["level"] == "attention":
+        yellow.append(f"防跌落稳定评分 {stability['score']}/100：" + "；".join(stability["reasons"]))
+    elif placed and stability["level"] == "risk":
+        red.append(f"防跌落稳定评分 {stability['score']}/100：" + "；".join(stability["reasons"]))
     health = "red" if red else ("yellow" if yellow else "green")
     for i, p in enumerate(placed, start=1):
         p.local_step_no = i
@@ -633,6 +846,7 @@ def summarize_attempt(attempt: ContainerAttempt) -> dict[str, Any]:
         "loaded_carton_count": len(placed),
         "stack_confirm_count": stack_confirm_count,
         "cg": cg,
+        "stability": stability,
         "health": health,
         "health_reasons": red + yellow,
         "red_reasons": red,

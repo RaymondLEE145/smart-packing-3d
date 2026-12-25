@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     frontend_dist: str = ""
     lcl_threshold_cbm: float = 20.0
     stack_max_layers: int = 8
-    min_support_ratio: float = 0.55
+    min_support_ratio: float = 0.80
     lcl_weight_ratio_kg_per_cbm: float = 1000.0
     heavy_density_kg_per_cbm: float = 500.0
     weight_close_ratio: float = 0.60

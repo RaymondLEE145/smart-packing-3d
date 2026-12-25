@@ -67,6 +67,7 @@ function buildInitialForm(plan, shipment, settings, supplierNames) {
   return {
     lclThreshold: strOf(opts.lcl_threshold_cbm ?? settings?.lcl_threshold_cbm ?? 20),
     stackMax: strOf(opts.stack_max_layers ?? settings?.stack_max_layers ?? 8),
+    packingMode: opts.packing_mode || 'balanced',
     currency: (opts.currency || 'USD').trim() || 'USD',
     lclPrice: strOf(opts.lcl_price_per_cbm),
     price20: strOf(opts.container_prices?.['20GP']),
@@ -589,6 +590,7 @@ export default function RecommendStep({
     const options = {
       lcl_threshold_cbm: lclThreshold,
       stack_max_layers: stackMax,
+      packing_mode: form.packingMode || 'balanced',
       currency: currencyInput,
       lcl_weight_ratio_kg_per_cbm: weightRatio,
       unload_order: Boolean(form.unloadOrder),
@@ -863,6 +865,30 @@ export default function RecommendStep({
         <div className="form-section">
           <div className="form-section-title">装柜约束</div>
           <div className="constraint-grid">
+            <div className="constraint-box is-on packing-mode-box">
+              <div className="field">
+                <label className="sub-label" htmlFor="rec-packing-mode">
+                  摆放策略（防跌落由装柜逻辑保证，不靠外部加固）
+                </label>
+                <select
+                  id="rec-packing-mode"
+                  className="select"
+                  value={form.packingMode}
+                  onChange={(event) => setForm((prev) => ({ ...prev, packingMode: event.target.value }))}
+                  disabled={busy}
+                >
+                  <option value="balanced">多策略平衡（推荐）：层铺稳定 + 紧凑立柱，多方案试算取优</option>
+                  <option value="layer_first">层铺稳定优先：先铺满底层，再逐层向上，更接近真实装柜</option>
+                  <option value="compact">紧凑立柱：靠柜尾集中向上堆叠，尽量吃满不规则空间</option>
+                </select>
+                <div className="field-hint">
+                  无论选哪种，硬性装柜逻辑都强制生效：箱体不超柜内尺寸、箱间不重叠、离地箱重心投影必须落在直接支撑面内、底部支撑率 ≥
+                  {fmtPct(settings?.min_support_ratio ?? 0.8, 0)}、上方箱不得重于下方支撑箱、不可堆叠箱不承压、堆码不超过
+                  {form.stackMax || 8} 层。摆不下时自动换排序/策略或换更大箱型，仍摆不下则明确列入未装入清单；不假设使用绑带、绳索等外力固定。
+                </div>
+              </div>
+            </div>
+
             <div className={`constraint-box ${form.unloadOrder ? 'is-on' : ''}`}>
               <label className="check-field constraint-toggle">
                 <input

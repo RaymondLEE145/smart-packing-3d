@@ -185,7 +185,7 @@ def test_sample_upload_recommend_pack_excel_and_unified(client):
     assert r.status_code == 200 and "spreadsheetml" in r.headers["content-type"]
     assert "%E8%A3%85%E6%9F%9C" in r.headers["content-disposition"] or "filename*=UTF-8" in r.headers["content-disposition"]
     sh = _sheets(r.content)
-    expected_sheets = ["装柜总方案", "柜型汇总", "装柜顺序指令（大白话）", "分层俯视图", "装载明细", "未装入或LCL货物清单",
+    expected_sheets = ["装柜总方案", "柜型汇总", "装柜大白话总则", "装柜顺序指令（大白话）", "分层俯视图", "装载明细", "未装入或LCL货物清单",
                        "箱单识别结果与来源追溯", "统一箱单汇总", "推荐推演过程"]
     for name in expected_sheets:
         assert name in sh, name
@@ -198,9 +198,32 @@ def test_sample_upload_recommend_pack_excel_and_unified(client):
     assert "转LCL情况" in summary_text and "1×40GP" in summary_text
     order_headers = [c.value for c in sh["装柜顺序指令（大白话）"][1]]
     for must in ("装柜步骤序号", "集装箱编号", "箱号或货号", "供应商", "产品名称", "单箱尺寸cm", "单箱毛重kg", "本步装入数量",
-                 "柜内位置距柜尾/距左侧/距底面cm", "旋转方向", "堆码说明", "备注"):
-        assert must in order_headers
+                 "柜内位置距柜尾/距左侧/距底面cm", "旋转方向", "堆码说明", "备注",
+                 "第几层（1=柜底）", "摆法简称（正放/横放/竖放）", "大白话摆放指令",
+                 "包装朝向详细说明（照此核对）", "下方支撑（放在谁上面）", "放好后检查"):
+        assert must in order_headers, must
     assert sh["装柜顺序指令（大白话）"].max_row == 105
+    # every operator-facing row really carries a plain-language posture + instruction and check
+    posture_idx = order_headers.index("摆法简称（正放/横放/竖放）") + 1
+    action_idx = order_headers.index("大白话摆放指令") + 1
+    orientation_idx = order_headers.index("包装朝向详细说明（照此核对）") + 1
+    support_idx = order_headers.index("下方支撑（放在谁上面）") + 1
+    check_idx = order_headers.index("放好后检查") + 1
+    for r in range(2, 106):
+        posture = str(sh["装柜顺序指令（大白话）"].cell(row=r, column=posture_idx).value)
+        action = str(sh["装柜顺序指令（大白话）"].cell(row=r, column=action_idx).value)
+        orientation = str(sh["装柜顺序指令（大白话）"].cell(row=r, column=orientation_idx).value)
+        support = str(sh["装柜顺序指令（大白话）"].cell(row=r, column=support_idx).value)
+        check = str(sh["装柜顺序指令（大白话）"].cell(row=r, column=check_idx).value)
+        assert any(k in posture for k in ("正放", "横着侧放", "竖着放")), posture
+        assert f"第{r - 1}步" in action and "进" in action and "柜" in action
+        assert "前后" in orientation and "左右" in orientation and "放好后" in orientation
+        assert "柜底" in support or "步的箱子上" in support
+        assert "不悬空" in check and "不出柜" in check
+    guide_text = "\n".join(str(c.value) for row in sh["装柜大白话总则"].iter_rows() for c in row if c.value is not None)
+    assert "从最里面往外装" in guide_text and "防跌落靠摆法，不靠绑带" in guide_text
+    assert "正放" in guide_text and "横着侧放" in guide_text and "竖着放" in guide_text
+    assert sh["装柜大白话总则"].freeze_panes == "A2" and sh["装柜大白话总则"].auto_filter.ref
     # top view sheet contains step numbers
     top_vals = [str(c.value) for row in sh["分层俯视图"].iter_rows() for c in row if c.value is not None]
     assert any(v.isdigit() and int(v) >= 1 for v in top_vals) and sh["分层俯视图"].max_column > 10

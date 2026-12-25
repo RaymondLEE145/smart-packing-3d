@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiGet } from './api.js';
+import { apiDelete, apiGet } from './api.js';
 import { PRODUCT_NAME, PRODUCT_SUBTITLE, shipmentStatusLabel } from './constants.js';
 import { BrandMark, Icon } from './components/Icons.jsx';
 import { Spinner } from './components/ui.jsx';
@@ -255,6 +255,100 @@ export default function App() {
     await loadShipment(Number(value), { restorePlan: false, manual: true });
   };
 
+  const clearCurrentBatch = useCallback(() => {
+    revRef.current += 1;
+    refreshSeqRef.current += 1;
+    currentIdRef.current = null;
+    setShipment(null);
+    setPlan(null);
+    setStep(1);
+    syncUrlShipment(null);
+    refreshShipmentsList({ silent: true });
+  }, [refreshShipmentsList]);
+
+  // After deleting a file / line / supplier / batch: re-read the batch list, reload the current
+  // batch (if it still exists) and drop any stale plan. If the batch disappeared, reset to upload.
+  const refreshAfterDeletion = useCallback(
+    async (shipmentId) => {
+      const list = await refreshShipmentsList({ silent: true });
+      const targetId = shipmentId != null ? Number(shipmentId) : currentIdRef.current ? Number(currentIdRef.current) : null;
+      const exists = targetId != null && list?.some((s) => Number(s.id) === targetId);
+      if (!exists) {
+        if (targetId == null || Number(currentIdRef.current) === targetId) {
+          clearCurrentBatch();
+        }
+        return null;
+      }
+      if (Number(currentIdRef.current) === targetId) {
+        revRef.current += 1;
+        refreshSeqRef.current += 1;
+        try {
+          const detail = await apiGet(`/api/shipments/${targetId}`);
+          setShipment(detail);
+          setPlan(null);
+          return detail;
+        } catch (err) {
+          if (err?.status === 404) clearCurrentBatch();
+          else throw err;
+        }
+      }
+      return null;
+    },
+    [clearCurrentBatch, refreshShipmentsList],
+  );
+
+  const handleSuppliersChanged = useCallback(async () => {
+    try {
+      const list = await apiGet('/api/suppliers');
+      if (Array.isArray(list)) setSuppliers(list);
+    } catch {
+      /* keep current list on transient error */
+    }
+    await refreshShipmentsList({ silent: true });
+    const id = currentIdRef.current;
+    if (!id) return;
+    try {
+      const detail = await apiGet(`/api/shipments/${id}`);
+      revRef.current += 1;
+      refreshSeqRef.current += 1;
+      setShipment(detail);
+      if (plan?.id) {
+        // supplier rename is propagated to saved packed-item snapshots; re-read the plan
+        // so labels in the 3D/order view are not stale until a full page refresh
+        try {
+          const updatedPlan = await apiGet(`/api/plans/${plan.id}`);
+          setPlan(updatedPlan);
+        } catch {
+          /* keep current plan; it may have just been removed or still loading */
+        }
+      }
+    } catch (err) {
+      if (err?.status === 404) clearCurrentBatch();
+    }
+  }, [clearCurrentBatch, plan?.id, refreshShipmentsList]);
+
+  const handleDeleteCurrentShipment = useCallback(async () => {
+    const current = currentIdRef.current ? shipment : null;
+    if (!current || busyShipment) return;
+    const ok = window.confirm(
+      `确定删除批次“${current.name}”吗？\n\n` +
+        '该批次的所有上传文件、识别/合并货行、全部方案和原文件都会删除，此操作不可恢复。供应商档案会保留，可继续用于新批次。',
+    );
+    if (!ok) return;
+    setBusyShipment(true);
+    try {
+      const result = await apiDelete(`/api/shipments/${current.id}`);
+      notify?.(result?.message || '批次已删除。', 'success');
+      setUploadEpoch((v) => v + 1);
+      await refreshAfterDeletion(null);
+      setStep(1);
+    } catch (err) {
+      notify(`删除批次失败：${err?.message || '未知错误'}`, 'error');
+    } finally {
+      setBusyShipment(false);
+    }
+  }, [busyShipment, notify, refreshAfterDeletion, shipment]);
+
   const handleSupplierCreated = useCallback(async (created) => {
     setSuppliers((prev) => {
       if (!created?.id) return prev;
@@ -390,6 +484,18 @@ export default function App() {
     [refreshShipmentsList],
   );
 
+  const handlePlanDeleted = useCallback(async () => {
+    if (!shipment?.id) {
+      revRef.current += 1;
+      setPlan(null);
+      setStep(2);
+      return;
+    }
+    await refreshAfterDeletion(shipment.id);
+    setPlan(null);
+    setStep(2);
+  }, [refreshAfterDeletion, shipment]);
+
   const handleContainerTypeUpdated = useCallback((updated) => {
     if (!updated?.id) return;
     setContainerTypes((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
@@ -490,9 +596,9 @@ export default function App() {
               </div>
             </a>
             <nav className="quick-links" aria-label="快捷链接">
-              <a className="quick-link" href="/api/templates/sample" title="下载示例箱单模板 /api/templates/sample">
+              <a className="quick-link" href="/api/templates/blank" title="下载空白箱单模板 /api/templates/blank（不含参考数据）">
                 <Icon name="download" size={14} />
-                <span>示例箱单模板</span>
+                <span>空白箱单模板</span>
               </a>
               <a className="quick-link" href="/api/templates/unified" title="下载我的统一箱单模板 /api/templates/unified">
                 <Icon name="download" size={14} />
@@ -574,6 +680,15 @@ export default function App() {
                   {shipment.file_count != null ? <span>{shipment.file_count} 个文件</span> : null}
                   {shipment.supplier_count != null ? <span>{shipment.supplier_count} 家供应商</span> : null}
                   <span>批次 #{shipment.id}</span>
+                  <button
+                    type="button"
+                    className="batch-delete-btn"
+                    onClick={handleDeleteCurrentShipment}
+                    disabled={busyShipment}
+                    title="删除当前批次及其文件、货行和方案"
+                  >
+                    删除批次
+                  </button>
                 </div>
               ) : (
                 <div className="batch-picker-meta">
@@ -595,8 +710,10 @@ export default function App() {
             settings={settings}
             notify={notify}
             onSupplierCreated={handleSupplierCreated}
+            onSuppliersChanged={handleSuppliersChanged}
             onUploadActivity={handleUploadActivity}
             refreshShipmentById={refreshShipmentById}
+            refreshAfterDeletion={refreshAfterDeletion}
             openLines={openLines}
           />
         ) : null}
@@ -610,6 +727,7 @@ export default function App() {
               notify={notify}
               onLinePatched={applyLineUpdate}
               refreshShipment={refreshCurrentShipment}
+              refreshAfterDeletion={refreshAfterDeletion}
               goRecommend={goRecommendFromLines}
               goUpload={() => setStep(1)}
             />
@@ -646,6 +764,7 @@ export default function App() {
               suppliers={suppliers}
               notify={notify}
               goRecommend={() => setStep(3)}
+              onPlanDeleted={handlePlanDeleted}
             />
           ) : (
             <NoBatchCard onGoUpload={() => setStep(1)} />

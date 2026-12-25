@@ -90,7 +90,11 @@ class WhatIf(BaseModel):
 class RecommendOptions(BaseModel):
     lcl_threshold_cbm: float | None = Field(default=None, gt=0, le=500, description="LCL 阈值（CBM），默认取系统设置 20")
     stack_max_layers: int | None = Field(default=None, ge=2, le=50, description="堆码层数上限，默认 8")
-    min_support_ratio: float | None = Field(default=None, gt=0, le=1, description="箱子底部最小支撑面积比例")
+    min_support_ratio: float | None = Field(default=None, gt=0, le=1, description="箱子底部最小支撑面积比例（纯装柜逻辑防跌落；默认 0.80，且箱体重心投影必须在支撑面内、重不压轻、不可堆叠箱不承压、不超层数上限）")
+    packing_mode: Literal["balanced", "layer_first", "compact"] = Field(
+        default="balanced",
+        description="装柜摆放策略：balanced=层铺稳定与紧凑立柱多策略取优；layer_first=先铺满底层再逐层向上（更稳更真实）；compact=靠柜尾集中向上堆叠",
+    )
     lcl_price_per_cbm: float | None = Field(default=None, ge=0, description="LCL 每 CBM 单价（用户输入，可选）")
     container20_price: float | None = Field(default=None, ge=0, description="20GP 包箱价（用户输入，可选）")
     container40_price: float | None = Field(default=None, ge=0)
@@ -140,7 +144,7 @@ class TemplateMappingUpdate(BaseModel):
 class SettingsPatch(BaseModel):
     lcl_threshold_cbm: float | None = Field(default=None, gt=0, le=500)
     stack_max_layers: int | None = Field(default=None, ge=2, le=50)
-    min_support_ratio: float | None = Field(default=None, gt=0, le=1)
+    min_support_ratio: float | None = Field(default=None, gt=0, le=1, description="离地箱底部最小支撑率，硬下限（纯装柜逻辑防跌落）")
     lcl_weight_ratio_kg_per_cbm: float | None = Field(default=None, gt=0, le=5000)
     heavy_density_kg_per_cbm: float | None = Field(default=None, gt=0, le=5000)
     weight_close_ratio: float | None = Field(default=None, gt=0, le=1)

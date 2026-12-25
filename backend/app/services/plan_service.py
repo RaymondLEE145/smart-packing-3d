@@ -116,6 +116,7 @@ def normalize_options(db: Session, raw: dict[str, Any] | None, what_if: dict[str
         "lcl_threshold_cbm": float(raw.get("lcl_threshold_cbm") if raw.get("lcl_threshold_cbm") is not None else defaults["lcl_threshold_cbm"]),
         "stack_max_layers": int(raw.get("stack_max_layers") if raw.get("stack_max_layers") is not None else defaults["stack_max_layers"]),
         "min_support_ratio": float(raw.get("min_support_ratio") if raw.get("min_support_ratio") is not None else defaults["min_support_ratio"]),
+        "packing_mode": str(raw.get("packing_mode") or "balanced"),
         "lcl_weight_ratio_kg_per_cbm": float(raw.get("lcl_weight_ratio_kg_per_cbm") or defaults["lcl_weight_ratio_kg_per_cbm"]),
         "heavy_density_kg_per_cbm": float(raw.get("heavy_density_kg_per_cbm") or defaults["heavy_density_kg_per_cbm"]),
         "weight_close_ratio": float(raw.get("weight_close_ratio") or defaults["weight_close_ratio"]),
@@ -137,6 +138,8 @@ def normalize_options(db: Session, raw: dict[str, Any] | None, what_if: dict[str
         raise PlanServiceError("底部支撑面积比例必须在 0–1 之间")
     if not (1 <= opts["max_cartons"] <= 10000):
         raise PlanServiceError("单次求解最大箱数 max_cartons 必须在 1–10000 之间")
+    if opts["packing_mode"] not in ("balanced", "layer_first", "compact"):
+        raise PlanServiceError("packing_mode 只能是 balanced / layer_first / compact")
     price_raw = raw.get("lcl_price_per_cbm")
     if price_raw is not None and str(price_raw).strip() != "":
         try:
@@ -244,6 +247,7 @@ def recommend_plan(
         "lcl_threshold_cbm": opts["lcl_threshold_cbm"],
         "stack_max_layers": opts["stack_max_layers"],
         "min_support_ratio": opts["min_support_ratio"],
+        "packing_mode": opts["packing_mode"],
         "lcl_weight_ratio_kg_per_cbm": opts["lcl_weight_ratio_kg_per_cbm"],
         "heavy_density_kg_per_cbm": opts["heavy_density_kg_per_cbm"],
         "weight_close_ratio": opts["weight_close_ratio"],
@@ -476,6 +480,7 @@ def pack_plan(
             weight_utilization=summ["weight_utilization"],
             loaded_carton_count=summ["loaded_carton_count"], unpacked_count=0,
             health=summ["health"], health_reasons=summ["health_reasons"], cg=summ["cg"],
+            stability=summ.get("stability"),
             stack_confirm_count=summ["stack_confirm_count"], notes=notes,
         )
         db.add(pc)
@@ -483,6 +488,13 @@ def pack_plan(
         for p in att.placements:
             global_step += 1
             placed_ids_all.add(p.box.uid)
+            stability_bits: list[str] = []
+            if p.layer_no > 1:
+                stability_bits.append(f"底部支撑率 {p.support_ratio * 100:.0f}%，重心投影在支撑面内（纯装柜逻辑）")
+            if p.boxes_above:
+                stability_bits.append(f"上方总箱数 {p.boxes_above}（含更高层）")
+            if p.stack_confirm and p.stack_note:
+                stability_bits.append(p.stack_note)
             db.add(PackedItem(
                 plan_id=plan.id, plan_container_id=pc.id, cargo_line_id=p.box.line_id,
                 supplier_id=p.box.supplier_id, container_no=f"C{seq}", step_no=global_step,
@@ -494,6 +506,9 @@ def pack_plan(
                 rotation_code=p.rotation_code, rotation_label=p.rotation_label,
                 weight_kg=round(p.box.weight, 3), stackable=p.box.stackable,
                 stack_confirm=p.stack_confirm, stack_note=p.stack_note or None,
+                support_ratio=round(float(p.support_ratio), 4), support_centered=bool(p.support_centered),
+                boxes_above=int(p.boxes_above or 0),
+                stability_note="；".join(stability_bits) or None,
                 notes=p.notes or None,
                 product_name=p.box.product_name, item_no=p.box.item_no or None,
                 carton_no=p.box.carton_no or None, supplier_name=p.box.supplier_name,

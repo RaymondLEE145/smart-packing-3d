@@ -263,6 +263,7 @@ class PlanContainer(Base):
     health: Mapped[str] = mapped_column(String(16), nullable=False, default="green")
     health_reasons: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     cg: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    stability: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     stack_confirm_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     notes: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
@@ -300,6 +301,10 @@ class PackedItem(Base):
     stackable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     stack_confirm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stack_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    support_ratio: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)  # 底部受支撑面积 / 底面积
+    support_centered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)  # 箱体重心投影是否在支撑面内
+    boxes_above: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # 压在其上方（XY投影重叠）的箱数
+    stability_note: Mapped[str | None] = mapped_column(String(300), nullable=True)  # 纯装柜逻辑稳定说明（不依赖外加绑扎）
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     product_name: Mapped[str] = mapped_column(String(400), nullable=False, default="")
     item_no: Mapped[str | None] = mapped_column(String(200), nullable=True)

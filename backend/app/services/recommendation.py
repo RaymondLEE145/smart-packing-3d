@@ -190,6 +190,7 @@ def _attempt_summary_dict(att: ContainerAttempt, seq: int) -> dict[str, Any]:
         "cg": m["cg"],
         "strategy_index": att.strategy_index,
         "strategy_label": att.strategy_label,
+        "stability": m.get("stability"),
         "notes": m["notes"],
     }
 

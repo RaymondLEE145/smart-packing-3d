@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from 'react';
-import { apiPatch, downloadAndSave } from '../api.js';
+import { apiDelete, apiPatch, downloadAndSave } from '../api.js';
 import {
   FIELD_LABEL,
   fmtInt,
@@ -48,6 +48,7 @@ export default function LinesStep({
   notify,
   onLinePatched,
   refreshShipment,
+  refreshAfterDeletion,
   goRecommend,
   goUpload,
 }) {
@@ -188,6 +189,29 @@ export default function LinesStep({
     const isVolume = field === 'volume_basis';
     const label = isVolume ? `行总体积采用${basis === 'declared' ? '标注值' : '推算值'}` : `行总重量采用${basis === 'declared' ? '标注值' : '推算值'}`;
     await doPatch(line, { [field]: basis }, `basis:${line.id}:${field}:${basis}`, `${label}。`);
+  };
+
+  const handleDeleteLine = async (line) => {
+    if (locked) return;
+    const ok = window.confirm(
+      `确定删除货行“${line.product_name || `#${line.id}`}”吗？\n\n` +
+        '该行货量会从统一箱单和推荐中移除；当前批次的旧方案会同步删除（3D/Excel 不能继续引用已删货物），需要重新推荐。此操作不可恢复。',
+    );
+    if (!ok) return;
+    setActionError('');
+    setBusyKey(`delete:${line.id}`);
+    try {
+      const result = await apiDelete(`/api/lines/${line.id}`);
+      notify?.(result?.message || '货行已删除。', 'success');
+      if (refreshAfterDeletion) await refreshAfterDeletion(shipment.id);
+      else await refreshAfterChange();
+    } catch (err) {
+      const message = err?.message || '删除货行失败';
+      setActionError(message);
+      notify?.(message, 'error');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleBulkConfirm = async () => {
@@ -678,6 +702,15 @@ export default function LinesStep({
                               >
                                 <Icon name="edit" size={13} />
                                 编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-xs"
+                                onClick={() => handleDeleteLine(line)}
+                                disabled={locked || Boolean(bulk)}
+                              >
+                                {busyKey === `delete:${line.id}` ? <Spinner size={12} /> : null}
+                                {busyKey === `delete:${line.id}` ? '删除中' : '删除'}
                               </button>
                             </div>
                           </td>

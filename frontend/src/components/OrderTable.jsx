@@ -8,6 +8,23 @@ function fmtCm(value) {
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
 }
 
+function plainPosture(item) {
+  switch (String(item?.rotation_code || '')) {
+    case '0':
+      return '正放';
+    case '90':
+      return '正放，水平转90°';
+    case 'flip_l':
+    case 'flip_hl':
+      return '横着侧放';
+    case 'flip_w':
+    case 'flip_hw':
+      return '竖着放';
+    default:
+      return item?.rotation_label || '按尺寸放';
+  }
+}
+
 export default function OrderTable({ containers, items, containerNo, selectedStep, onSelectItem, colorLookup }) {
   const [scope, setScope] = useState('current');
 
@@ -70,6 +87,7 @@ export default function OrderTable({ containers, items, containerNo, selectedSte
                 <th>产品 / 供应商</th>
                 <th>位置 x / y / z（cm）</th>
                 <th>旋转</th>
+                <th>摆法</th>
                 <th>堆码</th>
                 <th>备注</th>
               </tr>
@@ -136,6 +154,15 @@ export default function OrderTable({ containers, items, containerNo, selectedSte
                     </td>
                     <td>
                       <span className="rotation-tag">{item.rotation_label || '—'}</span>
+                    </td>
+                    <td>
+                      <span className="rotation-tag" title="详细的大白话朝向和逐箱装法，请下载装柜 Excel 查看“装柜顺序指令（大白话）”">
+                        {plainPosture(item)}
+                      </span>
+                      <div className="sub">
+                        支撑 {item.layer_no > 1 ? `${Math.round(Number(item.support_ratio || 0) * 100)}%` : '柜底'}
+                        {' · '}上方共 {item.boxes_above || 0} 箱（含高层）
+                      </div>
                     </td>
                     <td>
                       <div className="stack-cell">

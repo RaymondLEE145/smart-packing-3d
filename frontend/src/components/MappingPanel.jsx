@@ -86,7 +86,7 @@ export default function MappingPanel({ suppliers, supplierId, onSupplierChange, 
     setFormError('');
     const name = form.name.trim();
     if (!name) {
-      setFormError('请填写映射名称，例如“明辉家具厂 2025 箱单格式”。');
+      setFormError('请填写映射名称。');
       return;
     }
     const aliases = {};
@@ -284,7 +284,7 @@ export default function MappingPanel({ suppliers, supplierId, onSupplierChange, 
             className="input"
             value={form.name}
             maxLength={160}
-            placeholder="例如：明辉家具 2025 箱单格式"
+            placeholder="请输入模板名称，如：某供应商 2025 箱单格式"
             onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))}
             disabled={saving}
           />

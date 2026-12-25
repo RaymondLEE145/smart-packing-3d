@@ -255,6 +255,31 @@ SAMPLE_SUPPLIER_ROWS = [
 ]
 
 
+def build_blank_supplier_template() -> bytes:
+    """Empty supplier template (headers + instructions only; no reference rows/data)."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "供应商箱单"
+    widths = [22, 10, 9, 8, 11, 11, 11, 12, 13, 13, 10, 10, 10, 15, 10, 20]
+    write_table(ws, SAMPLE_SUPPLIER_HEADERS, [], widths)
+    style_body(ws, 2, 1, len(SAMPLE_SUPPLIER_HEADERS))
+    ws2 = wb.create_sheet("填写说明")
+    add_notes_sheet(ws2, "填写说明", [
+        "这是空白箱单模板，不包含任何示例业务数据；请从第 2 行开始填写你实际供应商的货物。",
+        "常用字段：产品名称或货号、每箱件数、箱数、单箱长/宽/高、单箱毛重；行总体积/行总重量可选。",
+        "带单位表头（如 单箱长(mm)、单箱毛重(g)、行总体积(CBM)）都可以识别并在后端统一换算为 cm / kg / CBM。",
+        "如果供应商使用别的列名（例如 PCS/CTN、CTNS、G.W.、Carton Size），可直接上传原始文件：第一次识别后系统会为该供应商自动保存字段别名映射，下次优先复用；也可以在前端“模板映射”里手工补充别名。",
+        "同一供应商可以继续上传第二份格式不同/列名不同的箱单，只要品名或货号+箱号一致且规格一致，就会合并汇总；不同供应商的数据不会合并。",
+        "注意：只有总件数时，系统会按每箱件数推断箱数并标记“待确认”，确认前不能进入 3D；标注总体积/总重量与推算值不一致时，必须人工选择采用标注值或推算值。",
+    ])
+    for sh in wb.worksheets:
+        sh.sheet_view.showGridLines = False
+        sh.freeze_panes = "A2"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def build_sample_supplier_template() -> bytes:
     wb = Workbook()
     ws = wb.active
