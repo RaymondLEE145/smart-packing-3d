@@ -95,6 +95,10 @@ DEFAULT_ALIASES: dict[str, list[str]] = {
         "Carton Size", "Carton Dimensions", "Carton Dim", "Dimensions", "Dimension", "Measurement", "Meas.",
         "Size", "L*W*H", "LxWxH", "L×W×H", "LWH", "长*宽*高", "长x宽x高", "长×宽×高",
     ],
+    "measure_unit": [
+        "单位", "尺寸单位", "长度单位", "计量单位", "包装单位", "规格单位", "尺寸单位说明",
+        "Dimension Unit", "Size Unit", "Unit of Measure", "Measurement Unit", "UOM", "U/M",
+    ],
     "length_cm": ["单箱长", "箱长", "长度", "长", "Length", "Length (cm)", "L", "L(cm)"],
     "width_cm": ["单箱宽", "箱宽", "宽度", "宽", "Width", "Width (cm)", "W", "W(cm)"],
     "height_cm": ["单箱高", "箱高", "高度", "高", "Height", "Height (cm)", "H", "H(cm)"],
@@ -178,22 +182,38 @@ def _strip_unit_suffix(norm: str) -> str:
     return norm
 
 
-def detect_unit(header: Any, kind: str) -> float:
-    """Detect a unit declared in a column header; default is cm / kg / CBM."""
+def detect_unit_explicit(header: Any, kind: str) -> tuple[float, bool]:
+    """Detect a unit declared in text for one kind.
+
+    Returns (factor-to-default-unit, was_a_unit_explicitly_found). A not-found result
+    returns (1.0, False) so callers can distinguish "header says cm" from "no unit stated"
+    and apply table-level captions / defaults with the right precedence.
+    """
     s = unicodedata.normalize("NFKC", str(header or "")).lower()
     table = {"length": LENGTH_UNITS, "weight": WEIGHT_UNITS, "volume": VOLUME_UNITS}.get(kind, {})
     if not table:
-        return 1.0
-    # Find unit tokens as standalone or inside parentheses / after slash.
+        return 1.0, False
+    # Find unit tokens as standalone words or inside parentheses / after slash.
     candidates = re.findall(r"[a-z]+|[\u4e00-\u9fff]+|[³\"]", s)
-    for token in sorted(candidates, key=len, reverse=True):
+    # "in" is both the inch abbreviation and an extremely common English preposition
+    # ("dimensions in mm"). Only accept it as inches when it is written like a unit
+    # (after a digit or inside parentheses/brackets), never in prose.
+    in_inch_form = bool(re.search(r"(?:\(|\[|\d)\s*in(?:\s*[)\]]|\b)", s))
+    for token in sorted(set(candidates), key=len, reverse=True):
+        if token == "in" and not in_inch_form:
+            continue
         if token in table:
-            return table[token]
+            return table[token], True
     # Chinese suffix without separators e.g. 毫米/厘米
     for token in sorted(table, key=len, reverse=True):
         if token and token in s and any("\u4e00" <= ch <= "\u9fff" for ch in token):
-            return table[token]
-    return 1.0
+            return table[token], True
+    return 1.0, False
+
+
+def detect_unit(header: Any, kind: str) -> float:
+    """Detect a unit declared in a column header; default is cm / kg / CBM."""
+    return detect_unit_explicit(header, kind)[0]
 
 
 def build_alias_index(mappings: Iterable[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -267,14 +287,28 @@ def match_header(value: Any, index: dict[str, Any]) -> tuple[str | None, int | N
     return None, None, False
 
 
-def field_unit(field_name: str, raw_header: Any) -> float:
+def _unit_kind_for_field(field_name: str) -> str | None:
     if field_name in ("length_cm", "width_cm", "height_cm", "dimensions"):
-        return detect_unit(raw_header, "length")
+        return "length"
     if field_name in ("gross_weight_kg", "line_weight_kg"):
-        return detect_unit(raw_header, "weight")
+        return "weight"
     if field_name == "line_volume_cbm":
-        return detect_unit(raw_header, "volume")
-    return 1.0
+        return "volume"
+    return None
+
+
+def field_unit(field_name: str, raw_header: Any) -> float:
+    kind = _unit_kind_for_field(field_name)
+    if not kind:
+        return 1.0
+    return detect_unit_explicit(raw_header, kind)[0]
+
+
+def field_unit_explicit(field_name: str, raw_header: Any) -> bool:
+    kind = _unit_kind_for_field(field_name)
+    if not kind:
+        return False
+    return detect_unit_explicit(raw_header, kind)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -316,31 +350,160 @@ def parse_number(value: Any) -> float | None:
         return None
 
 
-def parse_dimensions(value: Any, unit_factor: float = 1.0) -> tuple[float, float, float] | None:
-    s = clean_text(value).lower()
+def _numbers_from_text(text: Any) -> list[float]:
+    """Extract decimal numbers, handling thousands commas and decimal commas safely.
+
+    "1,200" -> 1200 (thousands comma) while "1,2" -> 1.2 (decimal comma). Inputs with
+    thousands separators like "1,200,500x800" are common in supplier sheets.
+    """
+    s = unicodedata.normalize("NFKC", str(text or "")).replace("，", ",")
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
+    s = s.replace(",", ".")
+    return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", s)]
+
+
+def _first_number_from_text(text: Any) -> float | None:
+    nums = _numbers_from_text(text)
+    return nums[0] if nums else None
+
+
+def parse_dimensions_with_unit(value: Any, unit_factor: float = 1.0) -> tuple[tuple[float, float, float] | None, bool]:
+    """Parse 长×宽×高 into cm.
+
+    A unit written inside the value wins over the header default. Each dimension segment
+    may carry its own unit ("1200mm x 80cm x 0.6m"). Returns (dimensions_cm, unit_found)
+    where unit_found means a unit was explicitly present in the value. No guessing of
+    mm/m from numeric magnitude is performed; that would silently create wrong cargo.
+    """
+    s = unicodedata.normalize("NFKC", clean_text(value)).lower()
     if not s:
-        return None
-    # a value-level unit wins over the header unit
-    val_unit = unit_factor
-    for token in ("mm", "毫米", "cm", "厘米", "inch", "英寸", "m", "米"):
-        if re.search(rf"(?:^|[^a-z]){re.escape(token)}(?:$|[^a-z])", s) and token:
-            if token in ("mm", "毫米"):
-                val_unit = 0.1
-            elif token in ("cm", "厘米"):
-                val_unit = 1.0
-            elif token in ("inch", "英寸"):
-                val_unit = 2.54
-            elif token in ("m", "米"):
-                val_unit = 100.0
-            break
-    s2 = re.sub(r"[^0-9.,]+", " ", s.replace(",", "."))
-    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", s2)]
+        return None, False
+    s = s.replace("×", "x").replace("✕", "x").replace("＊", "*").replace("，", ",")
+    global_factor, global_found = detect_unit_explicit(s, "length")
+    segments = [seg.strip() for seg in re.split(r"\s*[x*]\s*", s) if seg.strip()]
+    numeric_segments: list[tuple[str, float]] = []
+    for seg in segments:
+        n = _first_number_from_text(seg)
+        if n is not None:
+            numeric_segments.append((seg, n))
+    if len(numeric_segments) >= 3:
+        seg_units: list[tuple[float, bool]] = []
+        for seg, _n in numeric_segments[:3]:
+            seg_units.append(detect_unit_explicit(seg, "length"))
+        distinct = {round(f, 6) for f, found in seg_units if found}
+        per_seg_factor = next(iter(distinct)) if len(distinct) == 1 else None
+        dims: list[float] = []
+        found_any = False
+        for i, (_seg, n) in enumerate(numeric_segments[:3]):
+            f, found = seg_units[i]
+            if found:
+                found_any = True
+            else:
+                if len(distinct) == 1:
+                    f = next(iter(distinct))
+                elif len(distinct) == 0 and global_found:
+                    f = global_factor
+                else:
+                    f = unit_factor
+            dims.append(n * f)
+        found_any = found_any or global_found
+        l, w, h = dims
+        if l <= 0 or w <= 0 or h <= 0:
+            return None, found_any
+        return (round(l, 3), round(w, 3), round(h, 3)), found_any
+    nums = _numbers_from_text(s)
     if len(nums) < 3:
-        return None
-    l, w, h = nums[0] * val_unit, nums[1] * val_unit, nums[2] * val_unit
+        return None, global_found
+    f = global_factor if global_found else unit_factor
+    l, w, h = nums[0] * f, nums[1] * f, nums[2] * f
     if l <= 0 or w <= 0 or h <= 0:
-        return None
-    return round(l, 3), round(w, 3), round(h, 3)
+        return None, global_found
+    return (round(l, 3), round(w, 3), round(h, 3)), global_found
+
+
+def parse_dimensions(value: Any, unit_factor: float = 1.0) -> tuple[float, float, float] | None:
+    return parse_dimensions_with_unit(value, unit_factor)[0]
+
+
+def parse_measurement(value: Any, kind: str, default_factor: float = 1.0) -> tuple[float | None, bool]:
+    """Parse a single number with optional unit suffix; returns (value_in_default_unit, unit_found)."""
+    n = parse_number(value)
+    if n is None:
+        return None, False
+    factor, found = detect_unit_explicit(value, kind)
+    if found:
+        return n * factor, True
+    return n * default_factor, False
+
+
+META_CAPTION_RE = re.compile(
+    r"(单位\s*[:：=]|单位\s*$|尺寸单位|长度单位|重量单位|体积单位|计量单位|包装单位|规格单位|"
+    r"unit\s*[:：=]|units?\s+of\s+measure|uom\b|"
+    r"(?:all\s+)?dimensions?\s+in\b|dimensions?\s+unit|size\s+unit|measurement\s+unit|"
+    r"(?:all\s+)?sizes?\s+in\b|weights?\s+in\b|volumes?\s+in\b|单位\s*为)",
+    re.IGNORECASE,
+)
+
+_UNIT_KIND_RE = {
+    "length": re.compile(r"(尺寸|长宽高|单箱长|箱长|长度|长|宽度|宽|高度|高|dimension|size|length|width|height)", re.IGNORECASE),
+    "weight": re.compile(r"(重量|毛重|净重|单箱重|weight|gross|net)", re.IGNORECASE),
+    "volume": re.compile(r"(体积|容积|方数|材积|volume|cbm|cuft)", re.IGNORECASE),
+}
+
+
+def unit_hints_from_text(text: Any) -> dict[str, float]:
+    """Recognise a table/document caption such as '尺寸单位：MM' / 'Unit of Measure: CM'.
+
+    Only explicit unit captions are accepted (not arbitrary product text or data rows).
+    Returns factors for the measurement kinds named/implied by the caption.
+    """
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    low = s.lower()
+    if not s or not META_CAPTION_RE.search(low):
+        return {}
+    kinds: set[str] = set()
+    for kind, pattern in _UNIT_KIND_RE.items():
+        if pattern.search(low):
+            kinds.add(kind)
+    if not kinds:
+        # Generic "单位：mm" / "Unit: CM" - infer the kind from the unit token itself.
+        for kind in ("length", "weight", "volume"):
+            if detect_unit_explicit(s, kind)[1]:
+                kinds.add(kind)
+    hints: dict[str, float] = {}
+    for kind in kinds:
+        factor, found = detect_unit_explicit(s, kind)
+        if found:
+            hints[kind] = factor
+    return hints
+
+
+def unit_hints_from_row(texts: list[Any]) -> dict[str, float]:
+    nonempty = [clean_text(t) for t in texts if clean_text(t)]
+    if not nonempty:
+        return {}
+    return unit_hints_from_text(" | ".join(nonempty))
+
+
+def _looks_like_meta_identifier(value: Any) -> bool:
+    s = clean_text(value)
+    if not s:
+        return False
+    return bool(re.match(
+        r"^(?:全部|以上|本表|备注|注|说明|填表|制表|审核|审批|签字|日期|页码|总页数|单位|尺寸单位|长度单位|重量单位|体积单位)?"
+        r"(?:[：:]|\s*为|$)|^(?:all\s+(?:dimensions|sizes|weights|volumes)\b|total\b|grand\s+total\b|sub[\s-]*total\b|"
+        r"page\s+\d+|notes?\b|remark\b|prepared\s+by\b|checked\s+by\b)",
+        s, re.IGNORECASE,
+    ))
+
+
+def _is_unit_only_text(value: Any) -> bool:
+    norm = clean_header(value)
+    if not norm:
+        return False
+    return norm in LENGTH_UNITS or norm in WEIGHT_UNITS or norm in VOLUME_UNITS or norm in {
+        "unit", "units", "pcs", "pc", "ctn", "ctns", "set", "sets",
+    }
 
 
 def parse_bool(value: Any, default: bool) -> tuple[bool, bool]:
@@ -382,11 +545,14 @@ class HeaderInfo:
     template_ids: list[int]
     mapped_count: int
     fields_found: set[str]
+    # column indices whose header explicitly declares a unit (so a blank/default 1.0 can be told apart)
+    unit_explicit: set[int] = field(default_factory=set)
 
 
 def analyze_header_row(row: list[Cell], index: dict[str, Any]) -> HeaderInfo | None:
     columns: dict[int, str] = {}
     units: dict[int, float] = {}
+    explicit_units: set[int] = set()
     raw_headers: dict[int, str] = {}
     template_ids: set[int] = set()
     matched_by_template = False
@@ -402,6 +568,8 @@ def analyze_header_row(row: list[Cell], index: dict[str, Any]) -> HeaderInfo | N
             continue
         columns[i] = canon
         units[i] = field_unit(canon, text)
+        if field_unit_explicit(canon, text):
+            explicit_units.add(i)
         raw_headers[i] = text
         fields_found.add(canon)
         if via_template:
@@ -414,7 +582,7 @@ def analyze_header_row(row: list[Cell], index: dict[str, Any]) -> HeaderInfo | N
         return None
     if not (fields_found & METRIC_FIELDS):
         return None
-    return HeaderInfo(columns, units, raw_headers, matched_by_template, sorted(template_ids), len(columns), fields_found)
+    return HeaderInfo(columns, units, raw_headers, matched_by_template, sorted(template_ids), len(columns), fields_found, explicit_units)
 
 
 TOTAL_PATTERNS = re.compile(
@@ -475,6 +643,13 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
         return None, warnings
     if is_total_row(texts):
         return None, warnings
+    nonempty_texts = [t for t in texts if clean_text(t)]
+    # Unit captions / footer notes / unit-only rows are metadata, never cargo rows.
+    if nonempty_texts:
+        if _looks_like_meta_identifier(nonempty_texts[0]) and len(nonempty_texts) <= 6:
+            return None, warnings
+        if all(_is_unit_only_text(t) or re.fullmatch(r"[\d.,\sx×*()/]+", clean_text(t), re.IGNORECASE) for t in nonempty_texts):
+            return None, warnings
 
     get = lambda canon: None  # placeholder (overwritten below)
 
@@ -508,6 +683,7 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
     stack_raw, _ = raw("stackable")
     rot_raw, _ = raw("allow_rotate_90")
     inv_raw, _ = raw("allow_invert")
+    measure_unit_raw, _ = raw("measure_unit")
 
     product_name = clean_text(product_name)
     item_no = clean_text(item_no) or None
@@ -515,6 +691,8 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
     unload_port = clean_text(unload_port) or None
 
     # skip repeated header rows or junk rows with no identifiers at all
+    if _looks_like_meta_identifier(product_name) or (not product_name and _looks_like_meta_identifier(item_no)):
+        return None, warnings
     if not product_name and not item_no:
         # some templates only have numeric columns; cannot identify the row
         return None, warnings
@@ -522,12 +700,38 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
         product_name = item_no or ""
         warnings.append(_mk_warning("missing_product_name", "缺少产品名称，已暂用货号代替，请核对。", "product_name"))
 
-    # Identify unit metadata using column index.
-    def unit_for(canon: str) -> float:
+    # ------------------------------------------------------------------
+    # Unit resolution (kept separate from content extraction):
+    #   precedence: unit inside the value > per-row "单位" column > explicit column header
+    #               > table caption (meta.unit_hints) > documented default cm/kg/CBM.
+    # A per-row unit column holding "PCS"/"箱" is simply ignored as it is not a measure unit.
+    # ------------------------------------------------------------------
+    meta_units = context.get("unit_hints") or {}
+    row_units: dict[str, float] = {}
+    if measure_unit_raw:
+        for _kind in ("length", "weight", "volume"):
+            _factor, _found = detect_unit_explicit(measure_unit_raw, _kind)
+            if _found:
+                row_units[_kind] = _factor
+
+    def unit_for(canon: str, kind: str | None = None) -> tuple[float, bool, str]:
+        unit_kind = kind or _unit_kind_for_field(canon)
+        if not unit_kind:
+            return 1.0, False, "n/a"
         for idx, f in header.columns.items():
             if f == canon:
-                return header.units.get(idx, 1.0)
-        return 1.0
+                if unit_kind in row_units:
+                    return row_units[unit_kind], True, "row"
+                if idx in header.unit_explicit:
+                    return header.units.get(idx, 1.0), True, "header"
+                if unit_kind in meta_units:
+                    return float(meta_units[unit_kind]), True, "table"
+                return 1.0, False, "default"
+        if unit_kind in row_units:
+            return row_units[unit_kind], True, "row"
+        if unit_kind in meta_units:
+            return float(meta_units[unit_kind]), True, "table"
+        return 1.0, False, "default"
 
     field_conf: dict[str, float] = {}
     present_fields: set[str] = set()
@@ -563,15 +767,23 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
     # --- dimensions ---
     l_val, w_val, h_val = None, None, None
     dims_from_combined = False
-    separate = [parse_number(len_raw), parse_number(wid_raw), parse_number(hei_raw)]
+    dims_unit_known = False
+    l_factor, l_known, l_src = unit_for("length_cm", "length")
+    w_factor, w_known, w_src = unit_for("width_cm", "length")
+    h_factor, h_known, h_src = unit_for("height_cm", "length")
+    sep_len, sep_len_unit = parse_measurement(len_raw, "length", l_factor) if clean_text(len_raw) else (None, False)
+    sep_wid, sep_wid_unit = parse_measurement(wid_raw, "length", w_factor) if clean_text(wid_raw) else (None, False)
+    sep_hei, sep_hei_unit = parse_measurement(hei_raw, "length", h_factor) if clean_text(hei_raw) else (None, False)
+    separate = [sep_len, sep_wid, sep_hei]
+    dims_unit_known = bool(l_known or w_known or h_known or sep_len_unit or sep_wid_unit or sep_hei_unit)
     if all(v is not None and v > 0 for v in separate):
-        l_val = separate[0] * unit_for("length_cm")
-        w_val = separate[1] * unit_for("width_cm")
-        h_val = separate[2] * unit_for("height_cm")
+        l_val, w_val, h_val = separate[0], separate[1], separate[2]
         present_fields.update({"length_cm", "width_cm", "height_cm"})
         field_conf.update({"length_cm": c_len, "width_cm": c_wid, "height_cm": c_hei})
     elif dims_raw:
-        parsed = parse_dimensions(dims_raw, unit_for("dimensions"))
+        d_factor, d_known, d_src = unit_for("dimensions", "length")
+        parsed, dims_value_unit_found = parse_dimensions_with_unit(dims_raw, d_factor)
+        dims_unit_known = bool(d_known or dims_value_unit_found)
         if parsed:
             l_val, w_val, h_val = parsed
             dims_from_combined = True
@@ -582,36 +794,46 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
     elif any(v is not None for v in separate):
         warnings.append(_mk_warning("dimension_missing", "长/宽/高列不完整，单箱尺寸留空待补。", "dimensions"))
 
-    # --- weights ---
-    gross_w = parse_number(gw_raw)
+    # --- weights / declared volume / declared weight ---
+    gw_factor, gw_known, gw_src = unit_for("gross_weight_kg", "weight")
+    gross_w, gw_value_unit = parse_measurement(gw_raw, "weight", gw_factor) if clean_text(gw_raw) else (None, False)
+    weight_unit_known = bool(gw_known or gw_value_unit)
     if gw_raw and gross_w is None:
         warnings.append(_mk_warning("invalid_number", f"单箱毛重“{gw_raw}”无法识别为数字。", "gross_weight_kg"))
     if gross_w is not None and gross_w > 0:
-        gross_w = gross_w * unit_for("gross_weight_kg")
         present_fields.add("gross_weight_kg")
         field_conf["gross_weight_kg"] = c_gw
     else:
         gross_w = None
 
-    declared_volume = parse_number(vol_raw)
+    vol_factor, vol_known, vol_src = unit_for("line_volume_cbm", "volume")
+    declared_volume, vol_value_unit = parse_measurement(vol_raw, "volume", vol_factor) if clean_text(vol_raw) else (None, False)
+    volume_unit_known = bool(vol_known or vol_value_unit)
     if vol_raw and declared_volume is None:
         warnings.append(_mk_warning("invalid_number", f"行总体积“{vol_raw}”无法识别为数字。", "line_volume_cbm"))
     if declared_volume is not None and declared_volume > 0:
-        declared_volume = declared_volume * unit_for("line_volume_cbm")
         present_fields.add("line_volume_cbm")
         field_conf["line_volume_cbm"] = c_vol
     else:
         declared_volume = None
 
-    declared_weight = parse_number(wt_raw)
+    wt_factor, wt_known, wt_src = unit_for("line_weight_kg", "weight")
+    declared_weight, wt_value_unit = parse_measurement(wt_raw, "weight", wt_factor) if clean_text(wt_raw) else (None, False)
+    weight_unit_known = bool(weight_unit_known or wt_known or wt_value_unit)
     if wt_raw and declared_weight is None:
         warnings.append(_mk_warning("invalid_number", f"行总重量“{wt_raw}”无法识别为数字。", "line_weight_kg"))
     if declared_weight is not None and declared_weight > 0:
-        declared_weight = declared_weight * unit_for("line_weight_kg")
         present_fields.add("line_weight_kg")
         field_conf["line_weight_kg"] = c_wt
     else:
         declared_weight = None
+
+    if (l_val and w_val and h_val) and not dims_unit_known:
+        warnings.append(_mk_warning(
+            "unit_assumed_cm",
+            "未在表头、单位列或表格说明中识别到长度单位，已按厘米(cm)处理；如果原单使用 mm 或 m，请补上单位后重新上传，避免体积算错。",
+            "dimensions", "warning",
+        ))
 
     # --- carton count inference (only total pieces is not enough to confirm) ---
     if cartons is None:
@@ -836,10 +1058,18 @@ def parse_data_row(row: list[Cell], header: HeaderInfo, context: dict[str, Any],
         "extra": {
             "total_pcs": total_pcs,
             "dims_from_combined": dims_from_combined,
+            "unit_info": {
+                "length_unit_known": bool(dims_unit_known),
+                "weight_unit_known": bool(weight_unit_known),
+                "volume_unit_known": bool(volume_unit_known),
+                "row_unit_text": measure_unit_raw or None,
+                "table_unit_hints": meta_units or None,
+            },
             "raw": {k: v for k, v in {
                 "product_name": product_name, "item_no": item_no, "cartons": cartons_raw,
                 "pcs_per_carton": pcs_raw, "gross_weight_kg": gw_raw,
                 "line_volume_cbm": vol_raw, "line_weight_kg": wt_raw,
+                "measure_unit": measure_unit_raw,
             }.items() if v not in (None, "")},
         },
     }
@@ -865,6 +1095,9 @@ def extract_sections_from_rows(
     sections: list[TableSection] = []
     i = 0
     n = len(rows)
+    # unit captions found before a table (e.g. "尺寸单位：MM") are kept for this sheet and
+    # overridden by later captions. They are metadata only and never become data rows.
+    pending_unit_hints: dict[str, float] = dict(base_meta.get("unit_hints") or {})
     while i < n:
         row_no, cells = rows[i]
         row_texts = [to_text(c.value) for c in cells]
@@ -875,6 +1108,8 @@ def extract_sections_from_rows(
         if header is not None:
             meta = dict(base_meta)
             meta["header_row_no"] = row_no
+            if pending_unit_hints:
+                meta["unit_hints"] = {**pending_unit_hints}
             sec = TableSection(header=header, data_rows=[], meta=meta, header_row_raw=[clean_text(c.value) for c in cells])
             i += 1
             blank_streak = 0
@@ -891,6 +1126,16 @@ def extract_sections_from_rows(
                 # repeated header or a new table header ends this section
                 if analyze_header_row(rcells, index) is not None:
                     break
+                # a caption row inside a table (header then "单位：MM" then data) updates meta;
+                # only short caption-like rows are considered, so normal product rows never match.
+                nonempty_rcells = [t for t in rtexts if clean_text(t)]
+                if 0 < len(nonempty_rcells) <= 4:
+                    inner_hints = unit_hints_from_row(rtexts)
+                    if inner_hints:
+                        sec.meta["unit_hints"] = {**(sec.meta.get("unit_hints") or {}), **inner_hints}
+                        pending_unit_hints.update(inner_hints)
+                        i += 1
+                        continue
                 if is_total_row(rtexts):
                     i += 1
                     continue
@@ -898,6 +1143,11 @@ def extract_sections_from_rows(
                 i += 1
             sections.append(sec)
             continue
+        nonempty_texts = [t for t in row_texts if clean_text(t)]
+        if 0 < len(nonempty_texts) <= 4:
+            hints = unit_hints_from_row(row_texts)
+            if hints:
+                pending_unit_hints.update(hints)
         i += 1
     return sections
 
@@ -1023,6 +1273,11 @@ def parse_excel(
             "matched_by_template": s.header.matched_by_template,
             "template_ids": s.header.template_ids,
             "data_rows": len(s.data_rows),
+            "unit_hints": s.meta.get("unit_hints") or {},
+            "header_declared_units": {
+                str(idx): s.header.units.get(idx, 1.0)
+                for idx in sorted(s.header.unit_explicit)
+            },
             "format_signature": _signature_for_section(s),
         }
         for s in all_sections
@@ -1266,6 +1521,11 @@ def ocr_image_to_sections(
         raise ParseError("OCR 找到表头，但未识别到任何数据行。请检查图片是否完整。")
     meta = dict(base_meta or {})
     meta.setdefault("ocr", True)
+    pre_hints: dict[str, float] = {}
+    for row in rows[:header_i]:
+        pre_hints.update(unit_hints_from_row([it["text"] for it in row]))
+    if pre_hints:
+        meta["unit_hints"] = {**(meta.get("unit_hints") or {}), **pre_hints}
     return [TableSection(header=header_info, data_rows=data_rows, meta=meta, header_row_raw=[clean_text(c.value) for c in header_row_cells])]
 
 
@@ -1294,6 +1554,11 @@ def parse_image(
                 "matched_by_template": sections[0].header.matched_by_template,
                 "template_ids": sections[0].header.template_ids,
                 "data_rows": len(sections[0].data_rows),
+                "unit_hints": sections[0].meta.get("unit_hints") or {},
+                "header_declared_units": {
+                    str(idx): sections[0].header.units.get(idx, 1.0)
+                    for idx in sorted(sections[0].header.unit_explicit)
+                },
                 "format_signature": _signature_for_section(sections[0]),
             }],
             "used_template_ids": used,
@@ -1457,6 +1722,7 @@ def parse_pdf(
         page = doc.load_page(page_index)
         page_no = page_index + 1
         text = page.get_text("text") or ""
+        page_hints = unit_hints_from_text(text)
         page_sections: list[TableSection] = []
         tables = _find_tables_safe(page)
         for t_idx, table in enumerate(tables, start=1):
@@ -1496,6 +1762,9 @@ def parse_pdf(
                     continue
                 raise
         for sec in page_sections:
+            if page_hints:
+                # Table-local captions win; page-level caption is a fallback for tables that lack one.
+                sec.meta["unit_hints"] = {**page_hints, **(sec.meta.get("unit_hints") or {})}
             if sec.data_rows:
                 pages_with_lines.add(page_no)
                 all_sections.append(sec)
@@ -1516,6 +1785,11 @@ def parse_pdf(
             "matched_by_template": s.header.matched_by_template,
             "template_ids": s.header.template_ids,
             "data_rows": len(s.data_rows),
+            "unit_hints": s.meta.get("unit_hints") or {},
+            "header_declared_units": {
+                str(idx): s.header.units.get(idx, 1.0)
+                for idx in sorted(s.header.unit_explicit)
+            },
             "format_signature": _signature_for_section(s),
             "raw_headers": [clean_text(c) for c in s.header_row_raw],
         }

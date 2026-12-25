@@ -584,6 +584,11 @@ export default function LinesStep({
                                 {line.warnings.filter((w) => w.code === 'volume_missing' || w.code === 'weight_missing').map((w) => w.message).join('；')}
                               </div>
                             ) : null}
+                            {(line.warnings || []).some((w) => w.code === 'unit_assumed_cm') ? (
+                              <div className="cell-note text-warn">
+                                {(line.warnings || []).find((w) => w.code === 'unit_assumed_cm')?.message}
+                              </div>
+                            ) : null}
                           </td>
                           <td className={cellLow(line, 'item_no')} title={lowTitle(line, 'item_no')}>
                             {line.item_no || <span className="muted">—</span>}
