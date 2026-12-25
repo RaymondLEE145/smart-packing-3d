@@ -2200,6 +2200,7 @@ code {
   white-space: nowrap;
   transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
+.pos-hint { display: block; margin-top: 5px; font-size: 10.5px; line-height: 1.5; color: var(--muted-2); }
 .view-btn:hover:not(.active) { color: var(--navy); background: rgba(255, 255, 255, 0.7); }
 .view-btn.active { background: var(--navy); color: #fff; box-shadow: 0 8px 18px -12px rgba(18, 42, 68, 0.8); }
 .view-hint { font-size: 11.2px; color: var(--muted-2); line-height: 1.5; }
@@ -2226,6 +2227,10 @@ code {
 .hud-text { padding: 2px 7px; border-radius: 7px; background: rgba(255, 255, 255, 0.66); backdrop-filter: blur(4px); white-space: nowrap; }
 .hud-divider { width: 1px; height: 12px; background: rgba(18, 42, 68, 0.2); }
 .three-legend-hint { position: absolute; left: 12px; bottom: 10px; z-index: 3; display: flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.72); backdrop-filter: blur(4px); font-size: 10.8px; color: #5a6675; pointer-events: none; }
+.three-endstrip { position: absolute; z-index: 4; left: 50%; bottom: 10px; transform: translateX(-50%); display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; max-width: calc(100% - 330px); pointer-events: none; }
+.end-pill { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.35; letter-spacing: 0.01em; white-space: nowrap; box-shadow: 0 8px 20px -14px rgba(18, 42, 68, 0.8); }
+.end-pill-head { background: rgba(18, 42, 68, 0.94); color: #fff; }
+.end-pill-door { background: rgba(164, 107, 42, 0.96); color: #fff; }
 .legend-gold { display: inline-block; width: 10px; height: 10px; border-radius: 3px; border: 1.5px solid #d27a12; background: rgba(255, 200, 97, 0.45); }
 .three-overlay-message {
   position: absolute;
@@ -2606,6 +2611,11 @@ code {
   .step-heading-actions .btn { flex: 1 1 auto; width: 100%; }
 }
 
+@media (max-width: 900px) {
+  .three-endstrip { left: 10px; right: 10px; bottom: 36px; transform: none; max-width: none; justify-content: flex-start; gap: 4px; }
+  .end-pill { font-size: 10px; padding: 3px 8px; }
+  .three-legend-hint { font-size: 9.8px; max-width: calc(100% - 20px); white-space: normal; }
+}
 @media print {
   .topbar, .app-footer, .toast-viewport, .busy-dock, .viewer-downloads { display: none !important; }
   body { background: #fff; }

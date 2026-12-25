@@ -4,6 +4,7 @@
 > 前后端分离：**React + Vite + Three.js** 前端，**Python FastAPI + SQLAlchemy/Alembic + Celery/Redis** 后端，所有文件解析、字段归一、供应商模板映射、统一货行、推荐、3D 求解、Excel 生成和任务状态都由后端完成并持久化，前端只做上传、展示、人工修正、3D 渲染与下载。
 
 **在线地址（腾讯云）：** <https://settlement-cloud.taile5b846.ts.net:10000/> ｜ **接口文档：** `/docs` ｜ **README：** `/readme`
+**源码仓库：** <https://github.com/RaymondLEE145/smart-packing-3d>
 
 ---
 
@@ -38,7 +39,7 @@
   - **重量修正分支**：当剩余体积 < LCL 阈值，但密度 ≥ 500kg/CBM 或剩余重量 ≥ 任一箱型载重的 60%（可配置）时，同时输出“LCL 估算”和“1×20GP 整柜”对比（装不下时说明装不下），并提示重货 LCL 按体积重择大（默认 1CBM=1000kg）可能不经济。LCL 每 CBM 单价、20GP/40GP/40HQ 包箱价均为用户选填，不填就不估算金额、不编造运价。
 - **3D 装柜**：每箱独立长方体；极值点/角点搜索 + 六种排序策略（默认重货大箱优先、体积降序、最大底面积、高度降序、重货+高度、堆叠友好）取最优；默认从柜尾向柜门（X 轴）、从下往上（Z 轴）；支持水平旋转 90°、可倒置（六个方向）、重量/有效容积上限、底部支撑面积（默认 55%）、堆码校验（下方不可堆叠或超过层数上限默认 8 层时给“需确认堆码强度”标记）、卸货港顺序（后卸港靠柜尾）、供应商分区（柜尾→柜门），备注写明调整原因。返回每箱 x/y/z、放置后长宽高、旋转方向、全局装柜步骤序号、层号、柜号、供应商/分区/备注。
 - **装柜校验**：重心（偏离纵向中心线 >10% 或纵向位置不在 40%–60% 区间、高位重心 → 黄色警告）；实际装入体积/重量校验；健康度绿/黄/红及原因；**若存在未装入且不属于 LCL/尺寸超限的货物或利用率接近 100% 的异常柜，自动追加箱型重新求解，最多 5 次**（`pack_log` 记录每次追加与前后剩余）。因单箱尺寸/重量装不进任何箱型的货物永远不会被静默丢弃，直接进未装入清单并写明如“**单箱尺寸超过内宽235cm无法装入，建议侧装/拆装/特殊柜**”。
-- **3D 前端**：Three.js 半透明柜体、箱体供应商颜色+步骤号贴图、OrbitControls 旋转/缩放/平移、标准视角（等轴/俯视/尾视/门视/侧视/重置）、顺序播放/单步/速度、3D 与顺序表双向点击联动、选中详情（坐标/旋转/备注/堆码）、分层俯视图（SVG，标出步骤号）、柜型汇总健康度表、重心/堆码/超尺寸/LCL 警告、未装入清单。
+- **3D 前端**：Three.js 真实卡车场景——半透明柜体 + 车头/牵引车（驾驶室、挡风玻璃、大灯、后视镜、铜色腰线、排气管）+ 车板/护栏/多轴轮胎/路面/阴影；**X=0 为车头/柜头端（远离柜门），X=L 为铜色双开门（车尾）**，铜色门框、锁杆和 3D/2D “车头 / 柜头（X=0）”“柜门（车尾）”标牌共同标明前后；默认等轴视角从车头侧看，箱顶步骤号正向可读，标准视角（等轴（车头侧）/俯视/车头视/柜门视/侧视/重置）、OrbitControls 旋转/缩放/平移、顺序播放/单步/速度、3D 与顺序表双向点击联动、选中详情（坐标/旋转/备注/堆码，附“X=0 车头端、X=L 柜门”提示）、分层俯视图（SVG，标出步骤号）、柜型汇总健康度表、重心/堆码/超尺寸/LCL 警告、未装入清单。3D 场景只做展示优化，不改变后端推荐、装柜求解、坐标定义与 Excel 字段。
 - **Excel**：`GET /api/plans/{id}/excel` 由后端实时生成多 Sheet `.xlsx`（见第 6 节）。
 - **工程能力**：CORS、请求日志（`X-Request-ID`、耗时）、审计日志（`/api/audit-logs` 或前端查看）、文件内容/类型/大小校验、Celery Beat 每 30 分钟清理过期临时文件/无引用上传/旧导出、失败重试与错误详情；前端不使用 localStorage 存业务数据。
 - **数据模型**（SQLAlchemy）：`Supplier`、`UploadFile`（文件哈希、供应商、原始文件名、解析状态、置信度）、`Shipment`、`CargoLine`（产品/货号、每箱件数、箱数、单箱长宽高 cm、单箱毛重 kg、行总体积、行总重量、来源供应商、来源文件 `source_refs`、原始行号、人工修正标记及置信度/冲突信息）、`ContainerType`、`Plan`、`PlanContainer`、`PackedItem`、`UnpackedItem`、`TemplateMapping`、`AuditLog`，另有任务表 `Task` 与系统设置表 `AppSetting`。
@@ -102,7 +103,7 @@ docker compose logs -f api worker
 
 ### 方式 B：venv + uvicorn + 本地 Redis（本机 / Windows 无 Docker）
 
-要求 Python 3.12、Node 20+、Redis 5+。Windows 可直接使用 Redis-x64 可执行文件。
+要求 Python 3.12、Node 20+、**Redis 7+（推荐 Redis 8；本项目线上与本地实测使用 Redis 8.12.2）**。Windows 可直接使用 [redis-windows/redis-windows](https://github.com/redis-windows/redis-windows/releases) 的 Redis 8 构建。注意：Celery 5.7 / Kombu 5.7 在 Redis 5.0 上会因 Lua 脚本语法不兼容启动失败；旧版 Redis 5.0.14.1 仅作备用，不要与当前依赖搭配。
 
 ```powershell
 # 1) 后端虚拟环境与依赖
@@ -120,8 +121,11 @@ cd backend
 # 4) 启动 API（单进程，建议 --workers 1，任务由 worker 处理）
 ..\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 5) 另开一个终端启动 Celery worker + Beat（Windows 必须 --pool=solo）
-..\.venv\Scripts\python.exe -m celery -A app.celery_app:celery_app worker --loglevel=INFO --pool=solo -B
+# 5a) 另开一个终端启动 Celery worker（Windows 必须 --pool=solo；Windows 不支持 -B 内嵌 beat）
+..\.venv\Scripts\python.exe -m celery -A app.celery_app:celery_app worker --loglevel=INFO --pool=solo
+
+# 5b) 再开一个终端启动 Celery Beat（定时清理临时文件；不启动也不影响上传/装柜，只是不自动清理）
+..\.venv\Scripts\python.exe -m celery -A app.celery_app:celery_app beat --loglevel=INFO -s ..\data\celerybeat-schedule
 
 # 6) 前端构建与开发（另开终端）
 cd ..\frontend
@@ -142,7 +146,7 @@ npm run build      # 生产构建到 frontend/dist，由 FastAPI 在 / 托管
 - 进程与自启（任务计划，SYSTEM 身份开机启动）：
   - `Packing3DRedis` → `deploy\start-redis.cmd`（127.0.0.1:6379，密码在服务器 `redis.conf`）
   - `Packing3DAPI` → `deploy\start-api.cmd`（127.0.0.1:8000，uvicorn）
-  - `Packing3DWorker` → `deploy\start-worker.cmd`（Celery `--pool=solo`）
+  - `Packing3DWorker` → `deploy\start-worker.cmd`（Celery `--pool=solo`；Windows 不能把 Beat 内嵌在 worker 里，所以拆成单独任务）
   - `Packing3DBeat` → `deploy\start-beat.cmd`（Celery Beat：每 30 分钟清理过期临时文件/无引用上传/旧导出）
 - 公网入口：Tailscale Funnel `https://settlement-cloud.taile5b846.ts.net:10000/` → `127.0.0.1:8000`（443 与 8443 端口已有其他系统，勿动；本机只监听回环）。
 - 修改配置：服务器 `C:\apps\packing-3d\backend\.env`（已填 `DATA_DIR`、`REDIS_URL` 等）；修改后重启 `Packing3DAPI` / `Packing3DWorker`。
@@ -301,3 +305,5 @@ cd backend
 - 重货样例：6.25CBM / 20,000kg 低于 20CBM 阈值 → 建议 LCL，同时给出重量修正分支：LCL 计费体积 20CBM × 单价 80 = 1600，1×20GP 包箱价 1500，可选且更便宜；1×20GP 可装下（6.25CBM≤25.896，20,000kg≤28,000）。
 - 超尺寸样例：300×250×250cm 箱 → 不进入装柜，未装入清单与提醒明确“单箱尺寸超过内宽235cm无法装入，建议侧装/拆装/特殊柜”。
 - 图片/扫描 PDF（RapidOCR）样例 6 行全字段识别正确（置信度约 0.97+）；文本 PDF 表格 0.3s 解析 6 行全对。
+- 3D 展示优化（仅前端展示层）：新增车头牵引车、车板、轮胎、路面、铜色柜门（门框/锁杆/把手）和 X=0 车头端 / X=L 柜门端 3D+2D 标牌；默认等轴视角改到车头侧，箱顶步骤号不再镜像倒置；坐标、装柜顺序、推荐算法与 Excel 均未改动。
+- 线上真实链路（腾讯云 CVM：API + Celery worker + Redis 8 + SQLite）上传示例箱单→SSE 进度→识别 6 行 104 箱→推荐 A/B 均 1×40GP→3D 装柜 104 箱 0 未装入→装柜 Excel 36691 字节 / 统一箱单 10640 字节均 200。

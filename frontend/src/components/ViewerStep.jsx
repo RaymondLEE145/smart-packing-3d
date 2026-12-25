@@ -104,6 +104,7 @@ function SelectionCard({ item, mode, playing, hasItems, view, colorLookup }) {
                     距底面 z <b>{fmtCentimeter(item.z_cm)} cm</b>
                   </span>
                 </div>
+                <span className="pos-hint">X=0 是车头/柜头端（远离柜门），X 越大越靠近柜门；柜门在 X=L 一端。</span>
               </dd>
             </div>
             <div>

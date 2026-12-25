@@ -115,7 +115,7 @@ export default function TopView({ container, items, selectedStep, onSelectStep, 
         <div>
           <div className="mini-label">分层俯视图</div>
           <p className="topview-desc">
-            X 从柜尾到柜门（向右），Y 从左侧到右侧（向下）；当前显示第 <strong>{activeLayer}</strong> 层共{' '}
+            X 从柜尾（车头端，远离柜门）到柜门（向右），Y 从左侧到右侧（向下）；当前显示第 <strong>{activeLayer}</strong> 层共{' '}
             <strong>{layerItems.length}</strong> 箱。点击箱体可与 3D / 顺序表联动选中；俯视图按层显示全部箱体，不受 3D 播放进度限制。
           </p>
         </div>
@@ -155,15 +155,15 @@ export default function TopView({ container, items, selectedStep, onSelectStep, 
               </pattern>
             </defs>
 
-            {/* 标题 / 柜尾柜门标记 */}
+            {/* 标题 / 车头（柜尾）与柜门标记 */}
             <text x={margin.left} y={margin.top - 12} className="tv-axis-tag tv-tail-tag">
-              柜尾
+              车头侧 · 柜尾
             </text>
             <text x={margin.left + drawW} y={margin.top - 12} textAnchor="end" className="tv-axis-tag tv-door-tag">
-              柜门
+              柜门（车尾）
             </text>
             <text x={margin.left + drawW / 2} y={margin.top - 12} textAnchor="middle" className="tv-axis-title">
-              距柜尾 X（cm）
+              距柜尾（车头端）X（cm）→ 柜门
             </text>
             <text
               x={15}
