@@ -1,0 +1,3 @@
+# smart-packing-3d
+
+Initializing repository...
