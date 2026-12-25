@@ -1,0 +1,21 @@
+{
+  "name": "smart-packing-3d-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "多供应商箱单智能识别与3D装柜规划系统前端",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "three": "^0.170.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.21"
+  }
+}

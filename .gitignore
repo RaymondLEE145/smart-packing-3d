@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/.env
+backend/data/
+backend/.pytest_cache/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local runtime / test artifacts
+.tmp/
+.local/
+scripts/__pycache__/
+scripts/debug_*.py
+scripts/smoke_full.py
+scripts/make_*.py
+scripts/search_sessions.mjs
+scripts/render_api.mjs
+scripts/.render_keys.txt
+deploy/tencent/runtime/
+*.log
+*.zip
+secrets/
